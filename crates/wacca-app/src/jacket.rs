@@ -24,7 +24,7 @@ pub fn placeholder_color(key: &str) -> Rgba {
     [dim(r), dim(g), dim(b), 1.0]
 }
 
-/// Decoded RGBA8 jacket, or `None` if the file is missing or unreadable.
+/// Decoded RGBA8 jacket (PNG or JPEG), or `None` if the file is missing or unreadable.
 pub fn load(path: &Path) -> Option<([u32; 2], Vec<u8>)> {
     if !path.exists() {
         return None;
@@ -32,7 +32,7 @@ pub fn load(path: &Path) -> Option<([u32; 2], Vec<u8>)> {
     let bytes = std::fs::read(path)
         .map_err(|e| log::warn!("{}: {e}", path.display()))
         .ok()?;
-    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+    let img = image::load_from_memory(&bytes)
         .map_err(|e| log::warn!("{}: {e}", path.display()))
         .ok()?
         .to_rgba8();
@@ -107,6 +107,13 @@ mod tests {
             .unwrap();
         let (size, rgba) = load(&good).unwrap();
         assert_eq!((size, &rgba[..4]), ([2, 3], &[1u8, 2, 3, 4][..]));
+        let good_jpg = dir.join("cover.jpg");
+        image::RgbImage::from_pixel(4, 5, image::Rgb([200, 100, 50]))
+            .save(&good_jpg)
+            .unwrap();
+        let (jpg_size, jpg_rgba) = load(&good_jpg).unwrap();
+        assert_eq!(jpg_size, [4, 5]);
+        assert_eq!(jpg_rgba.len(), 4 * 5 * 4);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

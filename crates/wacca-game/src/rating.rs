@@ -73,10 +73,13 @@ pub fn player_rating(charts: &[RatedChart]) -> f64 {
     best(true, NEW_CHARTS) + best(false, OLD_CHARTS)
 }
 
-/// Player rating from the save's best scores of every played chart in `songs`.
+/// Player rating from the save's best scores of every played official chart in `songs`.
+///
+/// Custom charts (`s.custom == true`) are excluded so unofficial levels do not skew rating.
 pub fn save_rating(save: &SaveData, songs: &[Song]) -> f64 {
     let charts: Vec<RatedChart> = songs
         .iter()
+        .filter(|s| !s.custom)
         .flat_map(|s| {
             s.charts.iter().filter_map(move |c| {
                 let r = save.record(s.id, c.difficulty)?;
@@ -158,6 +161,7 @@ mod tests {
             jacket: String::new(),
             preview_begin: 0.0,
             preview_seconds: 0.0,
+            custom: false,
             charts: levels
                 .iter()
                 .map(|&(difficulty, level)| ChartEntry {
@@ -199,5 +203,17 @@ mod tests {
         play(&mut save, 2, Hard, 800_000); // old: 9 × 1
         play(&mut save, 9, Hard, 1_000_000); // not in the catalog
         assert_eq!(save_rating(&save, &songs), 4.0 + 37.5 + 9.0);
+    }
+
+    #[test]
+    fn save_rating_ignores_custom_songs() {
+        use Difficulty::{Expert, Normal};
+        let mut custom_song = song(100_001, 5, &[(Expert, 15.0)]);
+        custom_song.custom = true;
+        let songs = [song(1, 5, &[(Normal, 2.0)]), custom_song];
+        let mut save = SaveData::default();
+        play(&mut save, 1, Normal, 1_000_000); // 2.0 * 4 = 8.0
+        play(&mut save, 100_001, Expert, 1_000_000); // must be ignored
+        assert_eq!(save_rating(&save, &songs), 8.0);
     }
 }

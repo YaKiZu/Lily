@@ -74,6 +74,18 @@ impl VideoPlayer {
     /// Reads the stream header of `path`; decoding starts at the first [`frame_at`](Self::frame_at).
     /// `size`: scale frames down to `size` × `size` (rounded to even, never up).
     pub fn open(path: &Path, ffmpeg: &Path, size: Option<u32>) -> Result<Self, Error> {
+        Self::open_at(path, ffmpeg, size, 0.0)
+    }
+
+    /// Reads the stream header of `path` and, when `start_secs > 0.0`, immediately spawns `ffmpeg`
+    /// with `-ss` to decode from `start_secs`. When `start_secs <= 0.0`, decoding starts lazily at
+    /// the first [`frame_at`](Self::frame_at) or [`prepare_start`](Self::prepare_start).
+    pub fn open_at(
+        path: &Path,
+        ffmpeg: &Path,
+        size: Option<u32>,
+        start_secs: f64,
+    ) -> Result<Self, Error> {
         let file = File::open(path).map_err(|e| Error::File {
             path: path.to_path_buf(),
             source: e,
@@ -96,7 +108,7 @@ impl VideoPlayer {
             out[0],
             out[1]
         );
-        Ok(Self {
+        let mut player = Self {
             path: path.to_path_buf(),
             ffmpeg: ffmpeg.to_path_buf(),
             info,
@@ -106,11 +118,58 @@ impl VideoPlayer {
             shown: None,
             pending: None,
             failed: false,
-        })
+        };
+        if start_secs.is_finite() && start_secs > 0.0 {
+            let k = frame_index(start_secs, info.fps).unwrap_or(0);
+            if k > 0 {
+                player.restart(k);
+            }
+        }
+        Ok(player)
     }
 
     pub fn info(&self) -> SequenceHeader {
         self.info
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn scale(&self) -> Option<u32> {
+        self.scale
+    }
+
+    /// Whether the decoder has reached stream EOF and no decoded frames remain queued.
+    pub fn is_ended(&self) -> bool {
+        self.pending.is_none() && self.decoder.as_ref().is_some_and(|d| d.ended)
+    }
+
+    /// Whether a seeked decoder (`first > 0`) is still waiting to output its first frame.
+    pub fn is_seeking(&self) -> bool {
+        self.decoder
+            .as_ref()
+            .is_some_and(|d| d.first > 0 && !d.ended && d.next == d.first)
+    }
+
+    /// Whether the player failed to start or run `ffmpeg`.
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Prepares the player to stream from frame 0 for gameplay: reuses an active decoder spawned at
+    /// frame 0 and still near the beginning of the stream, otherwise restarts `ffmpeg` from frame 0
+    /// so frames buffer ahead during lead-in silence.
+    pub fn prepare_start(&mut self) {
+        if self.failed {
+            return;
+        }
+        let pending_index = self.pending.as_ref().map(|f| f.index);
+        let dec_state = self.decoder.as_ref().map(|d| (d.first, d.next, d.ended));
+        if !can_reuse_at_start(self.shown.is_some(), pending_index, dec_state) {
+            self.shown = None;
+            self.restart(0);
+        }
     }
 
     /// The frame to show at movie time `t` seconds (`None` before the movie starts or if decoding failed).
@@ -172,11 +231,23 @@ impl VideoPlayer {
     }
 }
 
+fn can_reuse_at_start(
+    has_shown: bool,
+    pending_index: Option<u64>,
+    decoder_state: Option<(u64, u64, bool)>,
+) -> bool {
+    !has_shown
+        && pending_index.is_none_or(|idx| idx <= 1)
+        && decoder_state.is_some_and(|(first, next, ended)| first == 0 && !ended && next <= 30)
+}
+
 /// One running ffmpeg process.
 #[derive(Debug)]
 struct Decoder {
     child: Child,
     rx: Receiver<Frame>,
+    /// Frame index this decoder was spawned to start from.
+    first: u64,
     /// Index of the next frame expected from the queue.
     next: u64,
     ended: bool,
@@ -225,6 +296,7 @@ impl Decoder {
         Ok(Self {
             child,
             rx,
+            first,
             next: first,
             ended: false,
             threads,
@@ -316,5 +388,21 @@ mod tests {
         read_frames(data.as_slice(), tx, 5, 2, 2);
         let got: Vec<u64> = rx.iter().map(|f| f.index).collect();
         assert_eq!(got, [5, 6]);
+    }
+
+    #[test]
+    fn prepare_start_reuses_only_unshown_decoders_started_at_frame_zero() {
+        assert!(can_reuse_at_start(false, None, Some((0, 0, false))));
+        assert!(can_reuse_at_start(false, Some(1), Some((0, 30, false))));
+        assert!(!can_reuse_at_start(false, Some(2), Some((0, 30, false))));
+        assert!(!can_reuse_at_start(true, None, Some((0, 0, false))));
+        assert!(!can_reuse_at_start(false, None, Some((0, 31, false))));
+        assert!(!can_reuse_at_start(false, None, Some((0, 5, true))));
+        // A preview stream opened via open_at(..., start_secs > 0) must ALWAYS restart at frame 0,
+        // even for tiny offsets whose frame index is <= 30.
+        assert!(!can_reuse_at_start(false, None, Some((1, 1, false))));
+        assert!(!can_reuse_at_start(false, None, Some((12, 12, false))));
+        assert!(!can_reuse_at_start(false, None, Some((960, 960, false))));
+        assert!(!can_reuse_at_start(false, None, None));
     }
 }

@@ -2,8 +2,16 @@
 // Y = −621 (±811 cm: fills the square view; BgCaptureTextureRenderTarget2D_Mat, KING frame 11389
 // eid 2783: emissive = capture colour, opaque).
 
+struct QuadParams {
+    brightness: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
 @group(0) @binding(0) var capture: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var<uniform> params: QuadParams;
 
 const DEPTH: f32 = 10.0 / 811.0;
 
@@ -23,19 +31,33 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureSample(capture, samp, in.uv).rgb, 1.0);
+    if params.brightness <= 0.0 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let linear_bg = max(textureSample(capture, samp, in.uv).rgb, vec3<f32>(0.0));
+    if params.brightness >= 1.0 {
+        return vec4<f32>(linear_bg, 1.0);
+    }
+    let scaled = pow(linear_bg, vec3<f32>(1.0 / 2.2)) * params.brightness;
+    return vec4<f32>(pow(scaled, vec3<f32>(2.2)), 1.0);
 }
 
-// The capture as the empty play view shows it, for UI images such as the options screen's monitor
-// (the real one is a preview capture of the play view): under the guide-lane cone's base colour
-// B_Color_5 with its no-movie depth fade (alpha 1 − min((w/600)³, 1), stage.wgsl), the cone point
-// seen at NDC radius ρ being Y = (190ρ − 175)/(ρ + 0.29167); then the main view's pow(1/2.2).
+// Preview zoom applied to `capture` so the bright central background fills the whole disc up
+// to the pink ring without its outer `DarkRadial` vignette or guide-lane dark border shrinking it.
+const PREVIEW_ZOOM: f32 = 1.32;
+
+// The capture rendered cleanly for the options screen's circular monitor disc, matching the BGA
+// video disc's edge-to-edge fill (`video.wgsl`), scaled by `params.brightness` (pure black at 0%).
 @fragment
 fn fs_display(in: VsOut) -> @location(0) vec4<f32> {
-    let bg = textureSample(capture, samp, in.uv).rgb;
     let rho = length(in.uv * 2.0 - 1.0);
-    let w = 190.0 - (190.0 * rho - 175.0) / (rho + 0.29167);
-    let lanes = 1.0 - min(pow(w / 600.0, 3.0), 1.0);
-    let c = mix(bg, vec3<f32>(0.0122, 0.0133, 0.0313), lanes);
-    return vec4<f32>(pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
+    let aa = max(fwidth(rho) * 1.5, 0.012);
+    let alpha = 1.0 - smoothstep(0.994 - aa, 0.994, rho);
+    if params.brightness <= 0.0 {
+        return vec4<f32>(0.0, 0.0, 0.0, alpha);
+    }
+    let sample_uv = (in.uv - 0.5) / PREVIEW_ZOOM + 0.5;
+    let bg = textureSample(capture, samp, sample_uv).rgb;
+    let display = pow(max(bg, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)) * params.brightness;
+    return vec4<f32>(display, alpha);
 }

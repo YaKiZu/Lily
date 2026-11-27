@@ -15,8 +15,13 @@ pub const INK: Rgba = hex(0x220038, 1.0);
 pub const PINK: Rgba = hex(0xfb02a8, 1.0);
 pub const WHITE: Rgba = hex(0xffffff, 1.0);
 /// `ColorTable` `MenuBtnColor` / `DecideBtnColor`.
-const MENU_BTN: Rgba = hex(0x147bcf, 1.0);
-const DECIDE_BTN: Rgba = hex(0xe50485, 1.0);
+pub const MENU_BTN: Rgba = hex(0x147bcf, 1.0);
+/// Pink/magenta rim halo shared by `GO`, `BACK` and `DIFFICULTY`.
+pub const DECIDE_BTN: Rgba = hex(0xe50485, 1.0);
+/// Light-blue rim halo used by the confirmation screen's `OPTIONS` tab.
+pub const OPTIONS_BTN: Rgba = hex(0x2eb8ff, 0.9);
+/// Purple rim halo used by the title screen's `EXIT` tab.
+pub const EXIT_BTN: Rgba = hex(0x7a1fd4, 0.9);
 
 /// Cell of the 8 × 4 icon atlas `uT_CMbtn_icn_UV`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,10 +188,39 @@ pub struct RimButtons {
     pub sort: Option<&'static str>,
 }
 
+/// Reference radial centre and height of rim wedges (`uT_CMbtn005`): outer edge reaches
+/// `480 + 110 / 2 = 535 >= CIRCLE_R (530)`, matching `GO`.
+pub const WEDGE_RADIUS: f32 = 480.0;
+pub const WEDGE_HEIGHT: f32 = 110.0;
+/// Radial midline inside the clipped halo core where icons and labels sit (`GO` = `487`).
+pub const WEDGE_CONTENT_RADIUS: f32 = 487.0;
+
+/// Polar-to-design point on a rim wedge at `degrees` from 6 o'clock (positive = left):
+/// `radius` outward from centre, `tangent` clockwise along the rim.
+pub fn rim_point(degrees: f32, radius: f32, tangent: f32) -> [f32; 2] {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    [-radius * sin + tangent * cos, radius * cos + tangent * sin]
+}
+
+/// Parameters for a tilted `uT_CMbtn005` halo tab along the rim.
+pub struct RimTab<'a> {
+    pub degrees: f32,
+    pub width: f32,
+    pub tint: Rgba,
+    pub icon: Icon,
+    pub icon_size: f32,
+    pub icon_tangent: f32,
+    pub label: &'a str,
+    pub label_size: f32,
+    pub label_tangent: f32,
+    pub label_color: Rgba,
+    pub hitbox: [f32; 2],
+    pub action: Action,
+}
+
 /// A coloured wedge on the rim at `degrees` from the bottom (positive = towards the left).
 fn wedge(p: &mut Painter, degrees: f32, radius: f32, size: [f32; 2], tint: Rgba) {
-    let a = degrees.to_radians();
-    let at = [-radius * a.sin(), radius * a.cos()];
+    let at = rim_point(degrees, radius, 0.0);
     p.tex_ex(
         "uT_CMbtn005",
         at,
@@ -198,64 +232,224 @@ fn wedge(p: &mut Painter, degrees: f32, radius: f32, size: [f32; 2], tint: Rgba)
     );
 }
 
+/// Draws a `uT_CMbtn005` halo wedge at `degrees` from 6 o'clock (positive = left) using the
+/// shared rim wedge radius and height.
+pub fn rim_wedge(p: &mut Painter, degrees: f32, width: f32, tint: Rgba) {
+    wedge(p, degrees, WEDGE_RADIUS, [width, WEDGE_HEIGHT], tint);
+}
+
+/// Draws a rim halo tab (`uT_CMbtn005`) whose outer halo reaches `CIRCLE_R`, with icon,
+/// aligned label and hitbox all centred inside the halo.
+pub fn rim_tab(p: &mut Painter, tab: RimTab<'_>) {
+    rim_wedge(p, tab.degrees, tab.width, tab.tint);
+    icon(
+        p,
+        tab.icon,
+        rim_point(tab.degrees, WEDGE_CONTENT_RADIUS, tab.icon_tangent),
+        tab.icon_size,
+        0.0,
+    );
+    p.text_turned(
+        tab.label,
+        rim_point(tab.degrees, WEDGE_CONTENT_RADIUS, tab.label_tangent),
+        tab.label_size,
+        tab.label_color,
+        tab.degrees,
+    );
+    p.button(
+        rim_point(tab.degrees, WEDGE_RADIUS, 0.0),
+        tab.hitbox,
+        tab.action,
+    );
+}
+
 /// The pink GO wedge at the bottom of the rim (timer icon, "GO").
 pub fn go(p: &mut Painter) {
-    wedge(p, 0.0, 480.0, [230.0, 110.0], DECIDE_BTN);
-    icon(p, Icon::Go, [-20.0, 487.0], 40.0, 0.0);
-    p.text("GO", [22.0, 487.0], 27.0, WHITE, Align::Center);
-    p.button([0.0, 480.0], [200.0, 90.0], Action::Confirm);
+    wedge(p, 0.0, WEDGE_RADIUS, [230.0, WEDGE_HEIGHT], DECIDE_BTN);
+    icon(
+        p,
+        Icon::Go,
+        rim_point(0.0, WEDGE_CONTENT_RADIUS, -20.0),
+        40.0,
+        0.0,
+    );
+    p.text(
+        "GO",
+        rim_point(0.0, WEDGE_CONTENT_RADIUS, 22.0),
+        27.0,
+        WHITE,
+        Align::Center,
+    );
+    p.button(
+        rim_point(0.0, WEDGE_RADIUS, 0.0),
+        [200.0, 90.0],
+        Action::Confirm,
+    );
 }
 
 /// The results screen's RETRY tab, styled and placed like the game's FAVORITE tab (a pale-blue
 /// rim wedge right of GO, a disc icon and a small turned label; E3 result frames).
 /// The original toggles a favourite there; this build keeps RETRY in its place.
 pub fn retry_tab(p: &mut Painter) {
-    let deg = -21.0;
-    wedge(p, deg, 478.0, [150.0, 122.0], hex(0x3d9be6, 0.8));
-    icon(p, Icon::Back, [172.0, 459.0], 40.0, 0.0);
-    p.text_turned("RETRY", [222.0, 434.0], 10.0, hex(0xe8f0ff, 1.0), deg);
-    p.button([190.0, 452.0], [130.0, 90.0], Action::Retry);
+    rim_tab(
+        p,
+        RimTab {
+            degrees: -24.0,
+            width: 170.0,
+            tint: hex(0x3d9be6, 0.8),
+            icon: Icon::Back,
+            icon_size: 32.0,
+            icon_tangent: -25.0,
+            label: "RETRY",
+            label_size: 11.0,
+            label_tangent: 19.0,
+            label_color: hex(0xe8f0ff, 1.0),
+            hitbox: [140.0, 96.0],
+            action: Action::Retry,
+        },
+    );
 }
 
-/// The DIFFICULTY button on the left rim.
+/// The DIFFICULTY button on the left rim (GO halo along [`WEDGE_RADIUS`] behind icon + label).
 pub fn difficulty(p: &mut Painter) {
+    rim_wedge(p, 84.0, 210.0, DECIDE_BTN);
     icon(p, Icon::Plus, [-492.0, -2.0], 30.0, 0.0);
     p.text_turned("DIFFICULTY", [-488.0, 63.0], 13.0, WHITE, 90.0);
     p.button([-480.0, 50.0], [70.0, 140.0], Action::Difficulty);
 }
 
-/// The BACK wedge, lower left.
+/// The BACK wedge, lower left (matches GO halo).
 pub fn back(p: &mut Painter) {
-    wedge(p, 51.0, 470.0, [170.0, 110.0], hex(0x6a1fb0, 0.9));
-    icon(p, Icon::Back, [-380.0, 310.0], 34.0, 0.0);
-    p.text_turned("BACK", [-352.0, 336.0], 12.0, WHITE, 51.0);
-    p.button([-365.0, 325.0], [110.0, 90.0], Action::Back);
+    rim_tab(
+        p,
+        RimTab {
+            degrees: 51.0,
+            width: 170.0,
+            tint: DECIDE_BTN,
+            icon: Icon::Back,
+            icon_size: 32.0,
+            icon_tangent: -24.0,
+            label: "BACK",
+            label_size: 12.0,
+            label_tangent: 18.0,
+            label_color: WHITE,
+            hitbox: [140.0, 96.0],
+            action: Action::Back,
+        },
+    );
+}
+
+/// Draws a rim navigation arrow (`uT_CMbtn005` blue halo + turned arrow icon) shared by the
+/// selection and mode screens; pass `None` when side navigation is locked.
+pub fn nav_arrow(p: &mut Painter, degrees: f32, dir: Icon, action: Option<Action>) {
+    wedge(
+        p,
+        degrees,
+        WEDGE_RADIUS,
+        [190.0, WEDGE_HEIGHT],
+        hex(0x1a4fb8, 0.9),
+    );
+    icon(
+        p,
+        dir,
+        rim_point(degrees, WEDGE_CONTENT_RADIUS, 0.0),
+        36.0,
+        degrees,
+    );
+    if let Some(a) = action {
+        p.button(rim_point(degrees, WEDGE_RADIUS, 0.0), [120.0, 96.0], a);
+    }
+}
+
+/// Normalized `(breath, flash)` waves in `0.0..=1.0` for menu card halos at UI clock `t` (s).
+pub fn halo_wave(t: f32) -> (f32, f32) {
+    // 1.8 Hz smooth cycle (C-continuous at any frame rate, calm trough at t = 0).
+    let breath = 0.5 - 0.5 * (t * 1.8 * std::f32::consts::TAU).cos();
+    let flash = breath * breath;
+    (breath, flash)
+}
+
+/// Draws an animated pink/white halo behind a selected frame and returns the modulated
+/// foreground tint (`base` pulsing gently toward white on each flash crest).
+/// Calls `emit(p, pad, tint)` outer-to-inner so callers can use [`Painter::tex`] or
+/// [`Painter::mirrored`] uniformly.
+pub fn frame_halo(
+    p: &mut Painter,
+    t: f32,
+    alpha: f32,
+    base: Rgba,
+    mut emit: impl FnMut(&mut Painter, f32, Rgba),
+) -> Rgba {
+    let (breath, flash) = halo_wave(t);
+    let layers = [
+        (
+            16.0 + 10.0 * breath,
+            hex(0xfb02a8, (0.11 + 0.15 * breath) * alpha),
+        ),
+        (
+            9.0 + 6.0 * breath,
+            hex(0xff52c8, (0.20 + 0.24 * breath) * alpha),
+        ),
+        (
+            3.5 + 3.0 * breath,
+            hex(0xffc2ee, (0.34 + 0.42 * flash) * alpha),
+        ),
+    ];
+    for (pad, tint) in layers {
+        emit(p, pad, tint);
+    }
+    let glow = 0.65 * flash;
+    [
+        base[0] + (1.0 - base[0]) * glow,
+        base[1] + (1.0 - base[1]) * glow,
+        base[2] + (1.0 - base[2]) * glow,
+        base[3] * alpha,
+    ]
 }
 
 /// The buttons around the rim: DIFFICULTY (left), BACK, SORT, the two arrows and GO.
 pub fn rim(p: &mut Painter, b: RimButtons) {
     go(p);
-    for d in [27.0, -27.0] {
-        wedge(p, d, 470.0, [190.0, 120.0], hex(0x1a4fb8, 0.9));
-    }
-    if b.sort.is_some() {
-        wedge(p, -46.0, 470.0, [170.0, 110.0], MENU_BTN);
+    for (d, ic, action) in [
+        (27.0, Icon::Left, Action::Left),
+        (-27.0, Icon::Right, Action::Right),
+    ] {
+        nav_arrow(p, d, ic, Some(action));
     }
     difficulty(p);
-
-    icon(p, Icon::Left, [-223.0, 438.0], 36.0, 45.0);
-    p.button([-223.0, 438.0], [110.0, 90.0], Action::Left);
-    icon(p, Icon::Right, [222.0, 437.0], 36.0, -45.0);
-    p.button([222.0, 437.0], [110.0, 90.0], Action::Right);
 
     if b.back {
         back(p);
     }
     if let Some(order) = b.sort {
-        icon(p, Icon::Sort, [348.0, 341.0], 34.0, 0.0);
-        p.text_turned("SORT", [374.0, 314.0], 12.0, WHITE, -41.0);
-        p.text_turned(order, [398.0, 342.0], 7.0, WHITE, -41.0);
-        p.button([362.0, 325.0], [110.0, 90.0], Action::NextSort);
+        let deg = -51.0;
+        wedge(p, deg, WEDGE_RADIUS, [170.0, WEDGE_HEIGHT], MENU_BTN);
+        icon(
+            p,
+            Icon::Sort,
+            rim_point(deg, WEDGE_CONTENT_RADIUS, -26.0),
+            32.0,
+            0.0,
+        );
+        p.text_turned(
+            "SORT",
+            rim_point(deg, WEDGE_CONTENT_RADIUS - 6.0, 20.0),
+            12.0,
+            WHITE,
+            deg,
+        );
+        p.text_turned(
+            order,
+            rim_point(deg, WEDGE_CONTENT_RADIUS + 9.0, 20.0),
+            7.0,
+            WHITE,
+            deg,
+        );
+        p.button(
+            rim_point(deg, WEDGE_RADIUS, 0.0),
+            [140.0, 96.0],
+            Action::NextSort,
+        );
     }
 }
 
@@ -288,5 +482,131 @@ mod tests {
         assert_eq!(at(-380.0, 310.0), Some(Action::Back));
         assert_eq!(at(348.0, 341.0), None);
         assert_eq!(at(222.0, 437.0), Some(Action::Right));
+    }
+
+    #[test]
+    fn rim_halos_align_with_go_reference_and_mirror_symmetrically() {
+        use crate::canvas::CIRCLE_R;
+        use crate::ui::Item;
+
+        let c = Canvas::fit(1080.0, 1080.0);
+        let mut p = Painter::new(c);
+        rim(
+            &mut p,
+            RimButtons {
+                back: true,
+                sort: Some("DEFAULT"),
+            },
+        );
+        retry_tab(&mut p);
+        let v = p.finish();
+
+        let center = c.pt([0.0, 0.0]);
+        let wedges: Vec<([f32; 2], Rgba)> = v
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Image {
+                    key, rect, tint, ..
+                } if key.ends_with("uT_CMbtn005") => {
+                    Some(([rect.x + rect.w / 2.0, rect.y + rect.h / 2.0], *tint))
+                }
+                _ => None,
+            })
+            .collect();
+        // GO + Left + Right + DIFFICULTY + BACK + SORT + RETRY = 7 halo wedges, all at WEDGE_RADIUS.
+        // GO, DIFFICULTY and BACK share the DECIDE_BTN halo tint.
+        assert_eq!(wedges.len(), 7);
+        assert_eq!(
+            wedges
+                .iter()
+                .filter(|(_, tint)| *tint == DECIDE_BTN)
+                .count(),
+            3
+        );
+        let scale = c.ring().scale;
+        for (w, _) in &wedges {
+            let r = (w[0] - center[0]).hypot(w[1] - center[1]) / scale;
+            assert!(
+                (r - WEDGE_RADIUS).abs() < 1e-2,
+                "wedge radius {r} != {WEDGE_RADIUS}"
+            );
+            assert!(
+                r + WEDGE_HEIGHT / 2.0 >= CIRCLE_R,
+                "halo outer reach {} < CIRCLE_R",
+                r + WEDGE_HEIGHT / 2.0
+            );
+        }
+
+        // BACK (+51°), SORT (-51°) and Left (+27°), Right (-27°) hitboxes mirror around centre.
+        let hitbox = |action| v.buttons.iter().find(|(_, a)| *a == action).unwrap().0;
+        let assert_mirror = |a, b| {
+            let (ra, rb) = (hitbox(a), hitbox(b));
+            let (ca, cb) = (
+                [ra.x + ra.w / 2.0, ra.y + ra.h / 2.0],
+                [rb.x + rb.w / 2.0, rb.y + rb.h / 2.0],
+            );
+            assert!(((ca[0] - center[0]) + (cb[0] - center[0])).abs() < 1e-2);
+            assert!((ca[1] - cb[1]).abs() < 1e-2);
+            assert!((ra.w - rb.w).abs() < 1e-2 && (ra.h - rb.h).abs() < 1e-2);
+        };
+        assert_mirror(Action::Back, Action::NextSort);
+        assert_mirror(Action::Left, Action::Right);
+
+        // Both the icon and label of every halo tab trigger the button cleanly.
+        assert_eq!(
+            v.hit(c.pt(rim_point(51.0, WEDGE_CONTENT_RADIUS, -24.0))),
+            Some(Action::Back)
+        );
+        assert_eq!(
+            v.hit(c.pt(rim_point(51.0, WEDGE_CONTENT_RADIUS, 18.0))),
+            Some(Action::Back)
+        );
+        assert_eq!(
+            v.hit(c.pt(rim_point(-51.0, WEDGE_CONTENT_RADIUS, -26.0))),
+            Some(Action::NextSort)
+        );
+        assert_eq!(
+            v.hit(c.pt(rim_point(-51.0, WEDGE_CONTENT_RADIUS, 20.0))),
+            Some(Action::NextSort)
+        );
+        assert_eq!(
+            v.hit(c.pt(rim_point(-24.0, WEDGE_CONTENT_RADIUS, -25.0))),
+            Some(Action::Retry)
+        );
+        assert_eq!(
+            v.hit(c.pt(rim_point(-24.0, WEDGE_CONTENT_RADIUS, 19.0))),
+            Some(Action::Retry)
+        );
+    }
+
+    #[test]
+    fn frame_halo_pulses_smoothly_and_scales_with_alpha() {
+        let (b0, f0) = halo_wave(0.0);
+        let peak_t = 0.5 / 1.8;
+        let (bp, fp) = halo_wave(peak_t);
+        assert!(b0.abs() < 1e-6 && f0.abs() < 1e-6);
+        assert!((bp - 1.0).abs() < 1e-5 && (fp - 1.0).abs() < 1e-5);
+
+        let c = Canvas::fit(1080.0, 1080.0);
+        let run = |t: f32, alpha: f32| {
+            let mut p = Painter::new(c);
+            let mut layers = Vec::new();
+            let tint = frame_halo(&mut p, t, alpha, hex(0xffe7ff, 1.0), |_, pad, col| {
+                layers.push((pad, col));
+            });
+            (layers, tint)
+        };
+        let (l0, t0) = run(0.0, 1.0);
+        let (lp, tp) = run(peak_t, 1.0);
+        let (l_half, t_half) = run(peak_t, 0.5);
+        assert_eq!(l0.len(), 3);
+        for (a, b) in l0.iter().zip(&lp) {
+            assert!(b.0 > a.0, "expected halo pad expansion at peak");
+            assert!(b.1[3] > a.1[3], "expected brighter halo alpha at peak");
+        }
+        assert!(tp[0] >= t0[0] && tp[1] > t0[1] && tp[2] >= t0[2]);
+        assert!((l_half[0].1[3] - 0.5 * lp[0].1[3]).abs() < 1e-6);
+        assert!((t_half[3] - 0.5).abs() < 1e-6);
     }
 }

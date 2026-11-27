@@ -10,6 +10,7 @@ log.workspace = true
 thiserror.workspace = true
 cridecoder = "0.3.7"
 cpal = "0.16.0"
+symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "wav", "pcm", "mp3"] }
 
 [lints]
 workspace = true

@@ -24,6 +24,9 @@ pub struct Song {
     pub preview_seconds: f64,
     /// Only difficulties that exist (level > 0 and chart file present).
     pub charts: Vec<ChartEntry>,
+    /// True for runtime-loaded community custom charts (not official catalog data).
+    #[serde(default, skip_serializing)]
+    pub custom: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

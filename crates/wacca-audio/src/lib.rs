@@ -5,6 +5,7 @@
 //! - [`cri`]: `@UTF` tables, AFS2 (`.awb`) indexes and the ACB cue map.
 //! - [`bank`]: opens a cue from `Sound/Bgm` as a streaming [`Decoder`].
 //! - [`hca`]: the [`Decoder`] trait and the HCA implementation (`cridecoder`).
+//! - [`stream`]: generic PCM decoding for `.ogg`, `.wav`, and `.mp3` (`symphonia`).
 //! - [`adx`]: CRI ADX decoding (20 of the sound effects).
 //! - [`se`]: the sound-effect bank (`MER_SE`, in-memory AWB) and the hit sounds of an SE set.
 //! - [`clock`] / [`player`]: `cpal` output, the device-driven song clock and sound-effect voices.
@@ -20,6 +21,7 @@ pub mod player;
 pub mod resample;
 pub mod se;
 mod sfx;
+pub mod stream;
 pub mod stretch;
 
 pub use bank::BgmBank;
@@ -30,3 +32,4 @@ pub use mixer::MAX_VOICES;
 pub use player::{OUTPUT_RATE, Player, VoiceId};
 pub use se::{DEFAULT_SE_SET, HitSounds, SeBank, SeSet};
 pub use sfx::Sfx;
+pub use stream::{AudioStream, open_audio_file};

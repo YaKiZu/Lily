@@ -45,6 +45,8 @@ pub enum PlayError {
     },
     #[error("audio: {0}")]
     Audio(#[from] wacca_audio::Error),
+    #[error("no BGM bank loaded")]
+    NoBgmBank,
 }
 
 /// What to play.
@@ -56,6 +58,8 @@ pub struct PlaySpec {
     pub difficulty: Option<Difficulty>,
     pub level: Option<f32>,
     pub chart_path: PathBuf,
+    /// Standalone audio file for custom charts (`None` → open cue from `BgmBank`).
+    pub audio_file: Option<PathBuf>,
     pub norma: f32,
     /// Background movie (`.usm`), if the chart has one.
     pub movie: Option<PathBuf>,
@@ -94,6 +98,13 @@ pub struct VideoSetup<'a> {
     pub ffmpeg: &'a std::path::Path,
     /// Decode size (the playfield's side in pixels).
     pub size: u32,
+}
+
+/// Audio source already loaded into the shared [`Player`] by menu preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreloadedAudio {
+    File(PathBuf),
+    Cue(String),
 }
 
 /// `<assets>/Movie/<name>.usm` for a catalog movie name (`None`, `""` and `"-"` = no movie).
@@ -149,15 +160,18 @@ pub struct PlayState {
 }
 
 impl PlayState {
-    /// Loads the song into `player` (replacing whatever it played). `hits(rate)` supplies the
-    /// hit sounds at the output rate (or `None` to play silently).
+    /// Loads the song into `player` (reusing `preloaded_audio` at normal speed when it matches the
+    /// chart's source). `hits(rate)` supplies the hit sounds at the output rate (or `None`).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         spec: PlaySpec,
         opts: PlayOptions,
         player: Arc<Player>,
-        bgm: &BgmBank,
+        bgm: Option<&BgmBank>,
         hits: impl FnOnce(u32) -> Option<HitSounds>,
         video: Option<VideoSetup>,
+        preloaded_audio: Option<&PreloadedAudio>,
+        preloaded_video: Option<VideoPlayer>,
     ) -> Result<Self, PlayError> {
         let chart = load_chart(&spec.chart_path)?;
         let chart = if opts.mirror {
@@ -165,27 +179,56 @@ impl PlayState {
         } else {
             chart
         };
-        let cue = &chart.header.music_file_path;
-        let music: Box<dyn Decoder> = Box::new(bgm.open_cue(cue)?);
-        let music = if opts.practice() {
-            Box::new(Stretched::new(music, opts.speed))
+        let reuse_audio = !opts.practice()
+            && preloaded_audio.is_some_and(|pre| match (&spec.audio_file, pre) {
+                (Some(path), PreloadedAudio::File(loaded)) => path == loaded,
+                (None, PreloadedAudio::Cue(cue)) => &chart.header.music_file_path == cue,
+                _ => false,
+            });
+        let source_label = if reuse_audio {
+            player.prepare_reuse();
+            match (&spec.audio_file, &chart.header.music_file_path) {
+                (Some(path), _) => format!("reused {}", path.display()),
+                (None, cue) => format!("reused cue {cue}"),
+            }
         } else {
-            music
+            let (source_label, music): (String, Box<dyn Decoder>) = match spec.audio_file.as_deref()
+            {
+                Some(path) => (
+                    path.display().to_string(),
+                    Box::new(wacca_audio::open_audio_file(path)?),
+                ),
+                None => {
+                    let cue = &chart.header.music_file_path;
+                    let bank = bgm.ok_or(PlayError::NoBgmBank)?;
+                    (format!("cue {cue}"), Box::new(bank.open_cue(cue)?))
+                }
+            };
+            let music = if opts.practice() {
+                Box::new(Stretched::new(music, opts.speed))
+            } else {
+                music
+            };
+            player.load(music)?;
+            source_label
         };
-        player.load(music)?;
         // The player counts real seconds; the song's are `speed` times as many.
         let end = end_time(&chart, player.duration() * opts.speed, opts.offset);
         log::info!(
-            "{}: cue {cue}, {} notes, mirror {}, play ends at chart {end:.2} s",
+            "{}: {source_label}, {} notes, mirror {}, play ends at chart {end:.2} s",
             spec.chart_path.display(),
             chart.notes.len(),
             opts.mirror
         );
         let hits = hits(player.sample_rate());
         let video = video.zip(spec.movie.as_deref()).and_then(|(v, path)| {
-            VideoPlayer::open(path, v.ffmpeg, Some(v.size))
-                .map_err(|e| log::warn!("background movie: {e}; playing without it"))
-                .ok()
+            let mut movie = preloaded_video.filter(|p| p.path() == path).or_else(|| {
+                VideoPlayer::open(path, v.ffmpeg, Some(v.size))
+                    .map_err(|e| log::warn!("background movie: {e}; playing without it"))
+                    .ok()
+            })?;
+            movie.prepare_start();
+            Some(movie)
         });
         Ok(Self {
             session: Session::new(&chart, opts.bonus_effect),
@@ -581,6 +624,7 @@ mod tests {
             difficulty: Some(Difficulty::Normal),
             level: Some(1.0),
             chart_path: PathBuf::new(),
+            audio_file: None,
             norma: 0.5,
             movie: None,
         };

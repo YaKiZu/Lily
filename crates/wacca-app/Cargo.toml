@@ -20,17 +20,22 @@ wacca-video.workspace = true
 wacca-setup = { path = "../wacca-setup" }
 log.workspace = true
 thiserror.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+toml = "0.8"
 winit = "0.30"
 wgpu = { version = "27", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl"] }
 pollster = "0.4"
 env_logger = { version = "0.11", default-features = false }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # Setup from a URL (the iPad's only way in). Not on Windows, which keeps its pinned dependency
 # set (CONTRIBUTING "Pinned dependencies") and has the archives flow.
 [target.'cfg(not(windows))'.dependencies]
 wacca-setup = { path = "../wacca-setup", features = ["download"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # dlopen of MultitouchSupport (the trackpad mode, src/trackpad.rs).

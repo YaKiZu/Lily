@@ -37,6 +37,40 @@ const TEXTURES: [(&str, bool); 6] = [
     ("vT_SnapNote00_00_m", false),
 ];
 
+/// Creates a 16-byte uniform buffer carrying `[brightness, 0, 0, 0]` initialized to `1.0`.
+pub(crate) fn brightness_uniform(device: &wgpu::Device, label: &'static str) -> wgpu::Buffer {
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    buf.slice(..)
+        .get_mapped_range_mut()
+        .copy_from_slice(bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 0.0]));
+    buf.unmap();
+    buf
+}
+
+/// Updates a 16-byte brightness uniform when the clamped `0.0..=1.0` value changes.
+pub(crate) fn write_brightness(
+    queue: &wgpu::Queue,
+    buf: &wgpu::Buffer,
+    current: &mut f32,
+    brightness: f32,
+) {
+    let b = if brightness.is_finite() {
+        brightness.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if (*current - b).abs() < 1e-6 {
+        return;
+    }
+    *current = b;
+    queue.write_buffer(buf, 0, bytemuck::cast_slice(&[b, 0.0f32, 0.0, 0.0]));
+}
+
 /// Depth state of the stage pass: reversed Z (`GreaterEqual`, cleared to 0).
 pub(crate) fn depth_state(write: bool) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {

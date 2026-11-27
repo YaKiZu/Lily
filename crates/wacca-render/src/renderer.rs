@@ -251,8 +251,16 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         frame: &crate::bg::BgFrame,
     ) {
-        self.bg.render(&self.device, &self.queue, encoder, frame);
+        if self.bg.brightness() > 0.0 {
+            self.bg.render(&self.device, &self.queue, encoder, frame);
+        }
         self.bg.render_display(encoder);
+    }
+
+    /// Renders the last uploaded movie frame (see [`Renderer::set_video_frame`]) with the active
+    /// background brightness directly into [`Renderer::background_display`], for live BGA preview.
+    pub fn render_video_display(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        self.video.render_display(encoder, self.bg.display())
     }
 
     /// The texture [`Renderer::render_background_display`] writes (RGBA8 display values, square).
@@ -316,6 +324,13 @@ impl Renderer {
         self.video.visible = visible;
     }
 
+    /// Brightness multiplier (`0.0..=1.0`) applied to both the BGA video and the playfield
+    /// background tunnel quad (never darkening notes, the ring, effects, or HUD).
+    pub fn set_background_brightness(&mut self, brightness: f32) {
+        self.video.set_brightness(&self.queue, brightness);
+        self.bg.set_brightness(&self.queue, brightness);
+    }
+
     /// Clears `target` (size `target_size` px) to black and draws `scene` in the centred 9:16 area
     /// (over the movie, when shown).
     pub fn render(
@@ -350,7 +365,7 @@ impl Renderer {
             self.stage.prepare(&self.device, &self.queue, stage, vp);
             self.fx.prepare(&self.device, &self.queue, stage);
             let background = stage.show_background && !self.video.shown();
-            if background {
+            if background && self.bg.brightness() > 0.0 {
                 self.bg
                     .render(&self.device, &self.queue, encoder, &stage.background);
             }

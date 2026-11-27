@@ -226,7 +226,8 @@ impl SongList {
         self.refresh();
     }
 
-    /// Bests over the songs of `genre` at difficulty `d`.
+    /// Bests over the songs of `genre` at difficulty `d` (strictly counting charts of `d`,
+    /// including for `CUSTOM`).
     pub fn stats(&self, genre: i8, d: Difficulty, save: &SaveData) -> FolderStats {
         let mut st = FolderStats::default();
         for s in self.songs.iter().filter(|s| s.genre == genre) {
@@ -316,6 +317,7 @@ pub(crate) mod tests {
             preview_begin: 0.0,
             preview_seconds: 10.0,
             charts,
+            custom: false,
         }
     }
 
@@ -454,5 +456,53 @@ pub(crate) mod tests {
         assert_eq!(st.grades, [1, 1, 0, 1, 1, 0]);
         assert_eq!(l.stats(0, Difficulty::Normal, &save).total, 1);
         assert_eq!(l.stats(2, Difficulty::Expert, &save).lamps, [0; 3]);
+    }
+
+    #[test]
+    fn custom_folder_stats_match_all_available_songs() {
+        use Difficulty::*;
+        let custom_genre = crate::custom_charts::CUSTOM_GENRE;
+        let custom_song = |id: u32, reading: &str, charts: Vec<ChartEntry>| Song {
+            genre: custom_genre,
+            custom: true,
+            ..song(id, reading, 0, charts)
+        };
+        let mut l = SongList::new(vec![
+            custom_song(
+                100_000,
+                "a",
+                vec![chart(Normal, 5.0), chart(Hard, 8.5), chart(Expert, 13.0)],
+            ),
+            custom_song(100_001, "b", vec![chart(Inferno, 14.5)]),
+            custom_song(100_002, "c", vec![chart(Hard, 9.0), chart(Expert, 12.0)]),
+            custom_song(100_003, "d", vec![chart(Expert, 11.5)]),
+        ]);
+        l.set_genre(Some(custom_genre));
+
+        let mut save = SaveData::default();
+        save.records.insert(
+            wacca_game::save::chart_key(100_001, Inferno),
+            ChartRecord {
+                best_lamp: Lamp::Clear,
+                best_grade: Some(Grade::SSS),
+                play_count: 1,
+                ..ChartRecord::default()
+            },
+        );
+
+        // Stats count strictly per difficulty while SongSelect still exposes all 4 custom songs.
+        for (diff, want_total, want_lamps, want_grades) in [
+            (Normal, 1, [0; 3], [0; 6]),
+            (Hard, 2, [0; 3], [0; 6]),
+            (Expert, 3, [0; 3], [0; 6]),
+            (Inferno, 1, [1, 0, 0], [1, 1, 1, 1, 1, 0]),
+        ] {
+            l.set_difficulty(diff);
+            assert_eq!(l.len(), 4);
+            let st = l.stats(custom_genre, diff, &save);
+            assert_eq!(st.total, want_total, "total mismatch for {diff:?}");
+            assert_eq!(st.lamps, want_lamps, "lamps mismatch for {diff:?}");
+            assert_eq!(st.grades, want_grades, "grades mismatch for {diff:?}");
+        }
     }
 }

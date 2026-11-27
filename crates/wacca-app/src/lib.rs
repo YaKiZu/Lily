@@ -22,6 +22,8 @@ mod canvas;
 mod category;
 mod chrome;
 mod circle;
+mod custom_charts;
+mod display_options;
 mod folder_dialog;
 mod folder_import;
 mod gesture;
@@ -34,6 +36,7 @@ mod labels;
 mod menu;
 mod menu_audio;
 mod mode;
+mod name_prompt;
 mod options;
 mod pacer;
 mod paths;
@@ -68,6 +71,7 @@ use wacca_game::save::{self, SaveData, Settings};
 use wacca_render::text::{Face, Fonts, TextError};
 
 use crate::args::{Args, ArgsError};
+use crate::custom_charts::CustomRegistry;
 use crate::menu::Menu;
 use crate::paths::Paths;
 use crate::play::PlaySpec;
@@ -250,6 +254,8 @@ fn settings(saved: &Settings, args: &Args) -> Settings {
     if let Some(speed) = args.practice {
         s.practice_speed = speed as f32;
     }
+    // Always start with the performance overlay off (toggled in-session via PERF INFO or F3).
+    s.perf_info = false;
     s
 }
 
@@ -259,6 +265,7 @@ fn start_spec(
     assets: &Path,
     chart: &Path,
     songs: &[Song],
+    custom: &CustomRegistry,
 ) -> Result<PlaySpec, ArgsError> {
     let r = args::resolve_chart(args, assets, chart)?;
     let song = r
@@ -266,6 +273,13 @@ fn start_spec(
         .as_deref()
         .and_then(|f| record::find_song(songs, f));
     let entry = song.zip(r.difficulty).and_then(|(s, d)| s.chart(d));
+    let chart_path = song
+        .zip(r.difficulty)
+        .and_then(|(s, d)| custom.chart_path(s.id, d))
+        .map_or(r.path, Path::to_path_buf);
+    let audio_file = song
+        .and_then(|s| custom.audio_path(s.id))
+        .map(Path::to_path_buf);
     Ok(PlaySpec {
         title: song.map_or_else(|| r.folder.clone().unwrap_or_default(), |s| s.title.clone()),
         jacket: song.map(|s| s.jacket.clone()).unwrap_or_default(),
@@ -275,25 +289,27 @@ fn start_spec(
         norma: entry.map(|e| e.norma).unwrap_or_else(|| {
             record::default_norma(r.difficulty.unwrap_or(wacca_chart::Difficulty::Expert))
         }),
-        chart_path: r.path,
+        chart_path,
+        audio_file,
         movie: play::movie_path(assets, entry.and_then(|e| e.movie.as_deref())),
     })
 }
 
-/// Game content from `assets` + `data`; what is missing is logged and left out (the caller
-/// checks [`missing_parts`]).
+/// Game content from `assets` + `data` + optional `CustomCharts`; what is missing is logged and
+/// left out (the caller checks [`missing_parts`]).
 #[derive(Debug)]
 pub struct Game {
     pub songs: Vec<Song>,
+    pub custom: CustomRegistry,
     pub bgm: Option<BgmBank>,
     pub se: Option<SeBank>,
     pub fonts: Fonts,
 }
 
 /// Loads [`Game`]; only finding no font at all (not even a Windows one) is an error.
-pub fn load_game(assets: &Path, data: &Path) -> Result<Game, TextError> {
+pub fn load_game(assets: &Path, data: &Path, custom_charts: &Path) -> Result<Game, TextError> {
     let list = data.join("songs.json");
-    let songs = match record::load_songs(&list) {
+    let mut songs = match record::load_songs(&list) {
         Ok(Some(s)) => s,
         Ok(None) => {
             log::warn!("{} missing (song select will be empty)", list.display());
@@ -304,6 +320,8 @@ pub fn load_game(assets: &Path, data: &Path) -> Result<Game, TextError> {
             Vec::new()
         }
     };
+    let custom = custom_charts::load(custom_charts, songs.iter().map(|s| s.id));
+    songs.extend(custom.songs);
     let bgm = BgmBank::open(assets.join("Sound").join("Bgm"))
         .map_err(|e| log::warn!("BGM bank: {e}"))
         .ok();
@@ -332,6 +350,7 @@ pub fn load_game(assets: &Path, data: &Path) -> Result<Game, TextError> {
     }
     Ok(Game {
         songs,
+        custom: custom.registry,
         bgm,
         se,
         fonts,
@@ -361,6 +380,7 @@ fn resolve_paths(args: &Args) -> Paths {
     paths::resolve(&paths::Inputs {
         assets: args.assets.as_deref(),
         data: args.data.as_deref(),
+        custom_charts: args.custom_charts.as_deref(),
         save: args.save.as_deref(),
         portable_flag: args.portable,
         exe_dir: exe.as_ref().map(|(d, _)| d.as_path()),
@@ -403,7 +423,7 @@ fn run(args: &Args, started: std::time::Instant) -> Result<(), Error> {
             .as_ref()
             .map_or("none".into(), |p| p.display().to_string())
     );
-    let game = load_game(&paths.assets, &paths.data)?;
+    let game = load_game(&paths.assets, &paths.data, &paths.custom_charts)?;
     let missing = missing_parts(&paths.assets, &paths.data, &game);
     let setup = if !missing.is_empty() {
         log::warn!("game files missing ({}); opening setup", missing.join(", "));
@@ -426,7 +446,7 @@ fn run(args: &Args, started: std::time::Instant) -> Result<(), Error> {
         .chart
         .as_deref()
         .filter(|_| setup.is_none())
-        .map(|c| start_spec(args, &paths.assets, c, &game.songs))
+        .map(|c| start_spec(args, &paths.assets, c, &game.songs, &game.custom))
         .transpose()?;
 
     migrate_legacy_save(paths.save.as_deref());
@@ -447,6 +467,8 @@ fn run(args: &Args, started: std::time::Instant) -> Result<(), Error> {
         list: SongList::new(game.songs),
         category: 0,
         options: options::OptionsMenu::default(),
+        display: display_options::DisplayMenu::default(),
+        name_prompt: name_prompt::NamePrompt::default(),
         settings: settings(&save.settings, args),
         autoplay: args.autoplay,
         calibration: Default::default(),
@@ -469,6 +491,8 @@ fn run(args: &Args, started: std::time::Instant) -> Result<(), Error> {
         Setup {
             assets: paths.assets.clone(),
             data: paths.data.clone(),
+            custom_charts: paths.custom_charts.clone(),
+            custom: game.custom,
             bgm: game.bgm,
             player: Arc::new(Player::new()?),
             se: game.se,
@@ -508,6 +532,11 @@ mod tests {
         assert_eq!(s.judge_offset, 3.0);
         let none = args::parse(["--assets".into(), "A".into()]).unwrap();
         assert_eq!(settings(&Settings::default(), &none), Settings::default());
+        let with_perf_on = Settings {
+            perf_info: true,
+            ..Settings::default()
+        };
+        assert!(!settings(&with_perf_on, &none).perf_info);
     }
 
     #[test]
@@ -529,7 +558,14 @@ mod tests {
                 .map(String::from),
         )
         .unwrap();
-        let s = start_spec(&a, Path::new("A"), a.chart.as_deref().unwrap(), &[]).unwrap();
+        let s = start_spec(
+            &a,
+            Path::new("A"),
+            a.chart.as_deref().unwrap(),
+            &[],
+            &CustomRegistry::default(),
+        )
+        .unwrap();
         assert_eq!((s.title.as_str(), s.song_id), ("S00-003", None));
         assert_eq!(
             s.norma,

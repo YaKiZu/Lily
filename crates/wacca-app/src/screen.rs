@@ -7,6 +7,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Title,
+    /// First-launch player-name prompt shown before [`Screen::Title`] when not yet configured.
+    NamePrompt,
     ModeSelect,
     Category,
     SongSelect,
@@ -15,6 +17,8 @@ pub enum Screen {
     Calibrate,
     Play,
     Results,
+    /// Display options opened from the title screen.
+    DisplayOptions,
     /// First-run setup.
     Setup,
 }
@@ -33,8 +37,14 @@ pub enum Event {
     Calibrate,
     /// Open setup from the title.
     Setup,
-    /// Setup finished or was left.
+    /// Open display options from the title.
+    DisplayOptions,
+    /// Apply display options and save them.
+    ApplyDisplay,
+    /// First-run setup finished or was left.
     SetupDone,
+    /// Advance from first-run setup to the initial player-name prompt.
+    NamePrompt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +60,7 @@ pub fn next(screen: Screen, event: Event) -> Next {
     match (screen, event) {
         (Title, Confirm) => Next::Go(ModeSelect),
         (Title, Back) => Next::Quit,
+        (Screen::NamePrompt, Confirm) => Next::Go(Title),
         (ModeSelect, Confirm) => Next::Go(Category),
         (ModeSelect, Back) => Next::Go(Title),
         (Category, Confirm) => Next::Go(SongSelect),
@@ -65,7 +76,10 @@ pub fn next(screen: Screen, event: Event) -> Next {
         (Results, Confirm | Back) => Next::Go(SongSelect),
         (Results, Retry) => Next::Go(Play),
         (Title, Event::Setup) => Next::Go(Screen::Setup),
+        (Title, Event::DisplayOptions) => Next::Go(Screen::DisplayOptions),
+        (Screen::DisplayOptions, Back) => Next::Go(Title),
         (Screen::Setup, SetupDone) => Next::Go(Title),
+        (Screen::Setup, Event::NamePrompt) => Next::Go(Screen::NamePrompt),
         _ => Next::Stay,
     }
 }
@@ -80,7 +94,12 @@ pub fn time_limit(screen: Screen) -> Option<f32> {
         Screen::Category | Screen::SongSelect => Some(99.0),
         Screen::Options => Some(25.0),
         Screen::Results => Some(15.0),
-        Screen::Title | Screen::Calibrate | Screen::Play | Screen::Setup => None,
+        Screen::Title
+        | Screen::NamePrompt
+        | Screen::Calibrate
+        | Screen::Play
+        | Screen::DisplayOptions
+        | Screen::Setup => None,
     }
 }
 
@@ -176,6 +195,37 @@ mod tests {
         assert_eq!(next(Screen::Setup, Event::Back), Next::Stay);
         assert_eq!(next(Screen::ModeSelect, Event::Setup), Next::Stay);
         assert_eq!(time_limit(Screen::Setup), None);
+    }
+
+    #[test]
+    fn name_prompt_chains_before_title_and_after_setup() {
+        assert_eq!(
+            next(Screen::Setup, Event::NamePrompt),
+            Next::Go(Screen::NamePrompt)
+        );
+        assert_eq!(
+            next(Screen::NamePrompt, Event::Confirm),
+            Next::Go(Screen::Title)
+        );
+        assert_eq!(next(Screen::NamePrompt, Event::Back), Next::Stay);
+        assert_eq!(time_limit(Screen::NamePrompt), None);
+    }
+
+    #[test]
+    fn display_options_opens_from_and_returns_to_the_title() {
+        assert_eq!(
+            next(Screen::Title, Event::DisplayOptions),
+            Next::Go(Screen::DisplayOptions)
+        );
+        assert_eq!(
+            next(Screen::DisplayOptions, Event::ApplyDisplay),
+            Next::Stay
+        );
+        assert_eq!(
+            next(Screen::DisplayOptions, Event::Back),
+            Next::Go(Screen::Title)
+        );
+        assert_eq!(time_limit(Screen::DisplayOptions), None);
     }
 
     #[test]

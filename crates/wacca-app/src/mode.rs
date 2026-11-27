@@ -153,13 +153,10 @@ fn bottom(p: &mut Painter) {
     }
     chrome::icon(p, Icon::Go, [-20.0, 487.0], 40.0, 0.0);
     p.text("GO", [22.0, 487.0], 27.0, WHITE, Align::Center);
-    for (x, y, icon, deg) in [
-        (-223.0, 438.0, Icon::Left, 45.0),
-        (222.0, 437.0, Icon::Right, -45.0),
-    ] {
-        p.tex("uT_CMen64_00", [x, y], [40.0, 40.0], WHITE);
-        chrome::icon(p, icon, [x, y], 28.0, deg);
+    for (deg, icon) in [(27.0, Icon::Left), (-27.0, Icon::Right)] {
+        chrome::nav_arrow(p, deg, icon, None);
     }
+    chrome::back(p);
 }
 
 #[cfg(test)]
@@ -188,15 +185,85 @@ mod tests {
         let c = Canvas::fit(1080.0, 1920.0);
         let v = view(c, 0.0, &chrome::Player::default());
         let texts = v.texts();
-        for name in ["Singleplayer", "Shop", "Multiplayer", "GO"] {
+        for name in ["Singleplayer", "Shop", "Multiplayer", "GO", "BACK"] {
             assert!(texts.contains(&name), "{name}");
         }
         for at in [[0.0, 283.0], DIAL, [0.0, 487.0]] {
             assert_eq!(v.hit(c.pt(at)), Some(Action::Confirm));
         }
+        assert_eq!(
+            v.hit(c.pt(chrome::rim_point(51.0, chrome::WEDGE_CONTENT_RADIUS, -24.0))),
+            Some(Action::Back)
+        );
+        assert_eq!(
+            v.hit(c.pt(chrome::rim_point(51.0, chrome::WEDGE_CONTENT_RADIUS, 18.0))),
+            Some(Action::Back)
+        );
         // Locked modes and the arrows are not buttons.
         for at in [[-361.0, 0.0], [361.0, 0.0], [-223.0, 438.0]] {
             assert_eq!(v.hit(c.pt(at)), None);
+        }
+        let overlap = |a: &wacca_render::layout::Rect, b: &wacca_render::layout::Rect| {
+            a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+        };
+        for i in 0..v.buttons.len() {
+            for j in (i + 1)..v.buttons.len() {
+                assert!(
+                    !overlap(&v.buttons[i].0, &v.buttons[j].0),
+                    "buttons overlap: {:?} vs {:?}",
+                    v.buttons[i],
+                    v.buttons[j]
+                );
+            }
+        }
+
+        // Rim halos behind the two arrows and BACK all match WEDGE_RADIUS and reach CIRCLE_R.
+        let center = c.pt([0.0, 0.0]);
+        let scale = c.ring().scale;
+        let rim_wedges: Vec<_> = v
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                crate::ui::Item::Image {
+                    key, rect, tint, ..
+                } if key.ends_with("uT_CMbtn005") && rect.w / scale < 250.0 => Some((*rect, *tint)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rim_wedges.len(), 3);
+        assert_eq!(
+            rim_wedges
+                .iter()
+                .filter(|(_, tint)| *tint == chrome::DECIDE_BTN)
+                .count(),
+            1
+        );
+        for (w, _) in rim_wedges {
+            let r = (w.x + w.w / 2.0 - center[0]).hypot(w.y + w.h / 2.0 - center[1]) / scale;
+            assert!((r - chrome::WEDGE_RADIUS).abs() < 1e-2);
+            assert!(r + chrome::WEDGE_HEIGHT / 2.0 >= crate::canvas::CIRCLE_R);
+        }
+        // Arrows match chrome::rim (size 36, no uT_CMen64_00 background discs).
+        assert!(!v.items.iter().any(|i| matches!(
+            i,
+            crate::ui::Item::Image { key, .. } if key.ends_with("uT_CMen64_00")
+        )));
+        let arrow_uvs = [chrome::Icon::Left.uv(), chrome::Icon::Right.uv()];
+        let arrow_icons: Vec<_> = v
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                crate::ui::Item::Image { key, rect, uv, .. }
+                    if key.ends_with("uT_CMbtn_icn_UV") && arrow_uvs.contains(uv) =>
+                {
+                    Some(rect.w / scale)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arrow_icons.len(), 2);
+        for side in arrow_icons {
+            assert!((side - 36.0).abs() < 1e-2);
         }
     }
 }

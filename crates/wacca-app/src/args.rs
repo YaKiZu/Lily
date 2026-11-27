@@ -6,7 +6,7 @@ use wacca_chart::Difficulty;
 
 use crate::screen::Screen;
 
-pub const USAGE: &str = "usage: lily [--assets <dir>] [--data <dir>] [--save <file>] [--portable] \
+pub const USAGE: &str = "usage: lily [--assets <dir>] [--data <dir>] [--custom-charts <dir>] [--save <file>] [--portable] \
 [--windowed] [--autoplay] [--speed 1.0..6.0] [--practice 0.1..3.0] [--offset-ms N] \
 [--screen title|mode|category|select|options|calibrate|results|setup] \
 [--setup-source <dir> | --setup-url <address> [--setup-start]] \
@@ -45,6 +45,8 @@ pub struct Args {
     pub offset: Option<f64>,
     /// Directory with `songs.json`, `jackets/`, `fonts/` (from `wacca-convert`).
     pub data: Option<PathBuf>,
+    /// Folder with community custom charts (default: `<root>/CustomCharts`).
+    pub custom_charts: Option<PathBuf>,
     /// Save file (default `%APPDATA%/lily/save.json`, or `save/save.json` next to the
     /// executable when portable).
     pub save: Option<PathBuf>,
@@ -64,6 +66,7 @@ pub struct Args {
 fn screen(v: &str) -> Option<Screen> {
     Some(match v {
         "title" => Screen::Title,
+        "name" => Screen::NamePrompt,
         "mode" => Screen::ModeSelect,
         "category" => Screen::Category,
         "select" => Screen::SongSelect,
@@ -102,6 +105,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, ArgsError> 
         practice: None,
         offset: None,
         data: None,
+        custom_charts: None,
         save: None,
         portable: false,
         setup_source: None,
@@ -128,6 +132,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, ArgsError> 
                 })?);
             }
             "--data" => out.data = Some(value("--data", args.next())?),
+            "--custom-charts" => {
+                out.custom_charts = Some(value("--custom-charts", args.next())?);
+            }
             "--difficulty" => diff = Some(value::<String>("--difficulty", args.next())?),
             "--autoplay" => out.autoplay = true,
             "--speed" => {
@@ -226,13 +233,14 @@ mod tests {
 
     #[test]
     fn parses_all_flags() {
-        let a = args("--assets A --chart c.mer --autoplay --speed 2.5 --offset-ms -20 --data D --difficulty hard --save S --windowed").unwrap();
+        let a = args("--assets A --chart c.mer --autoplay --speed 2.5 --offset-ms -20 --data D --custom-charts C --difficulty hard --save S --windowed").unwrap();
         assert_eq!(a.assets, Some(PathBuf::from("A")));
         assert_eq!(a.chart, Some(PathBuf::from("c.mer")));
         assert!(a.autoplay && a.windowed);
         assert_eq!(a.speed, Some(2.5));
         assert!((a.offset.unwrap() + 0.020).abs() < 1e-12);
         assert_eq!(a.data, Some(PathBuf::from("D")));
+        assert_eq!(a.custom_charts, Some(PathBuf::from("C")));
         assert_eq!(a.save, Some(PathBuf::from("S")));
         assert_eq!(a.difficulty, Some(Difficulty::Hard));
         assert_eq!(a.screen, None);
@@ -281,6 +289,10 @@ mod tests {
         assert!(a.portable && a.setup_start);
         assert_eq!(a.screen, Some(Screen::Setup));
         assert_eq!(a.setup_source, Some(PathBuf::from("C:/G")));
+        assert_eq!(
+            args("--screen name").unwrap().screen,
+            Some(Screen::NamePrompt)
+        );
     }
 
     #[test]

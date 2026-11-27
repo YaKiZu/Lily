@@ -30,7 +30,12 @@ pub enum Action {
     Genre(i32),
     Retry,
     /// Open first-run setup again (title screen).
+    /// Open setup from the title screen.
     Setup,
+    /// Open display options from the title screen.
+    DisplayOptions,
+    /// Apply and save display options.
+    ApplyDisplay,
     /// Setup: use a Lily folder already on this device (Android's folder picker).
     Import,
 }

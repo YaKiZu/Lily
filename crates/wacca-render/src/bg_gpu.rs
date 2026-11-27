@@ -12,7 +12,7 @@ use crate::particles::FxVertex;
 use crate::sprites::{self, Image};
 use crate::stage_gpu::{HDR_FORMAT, depth_state, upload};
 
-const CAPTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub(crate) const CAPTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MIN_BUFFER_BYTES: u64 = 64 * 1024;
 /// Side of the display copy of the capture (UI previews).
@@ -55,6 +55,8 @@ pub(crate) struct BgLayer {
     depth: wgpu::TextureView,
     quad: wgpu::RenderPipeline,
     quad_bind: wgpu::BindGroup,
+    quad_uniform: wgpu::Buffer,
+    quad_brightness: f32,
     display_pipeline: wgpu::RenderPipeline,
     display: wgpu::Texture,
     loaded: Option<Loaded>,
@@ -212,7 +214,7 @@ impl BgLayer {
 
         let quad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bg quad"),
-            entries: &[tex(0), sampler(1)],
+            entries: &[tex(0), sampler(1), uniform(2, fragment)],
         });
         let quad_module = device.create_shader_module(wgpu::include_wgsl!("bg_quad.wgsl"));
         let quad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -291,6 +293,7 @@ impl BgLayer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let quad_uniform = crate::stage_gpu::brightness_uniform(device, "bg quad params");
         let quad_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg quad"),
             layout: &quad_layout,
@@ -302,6 +305,10 @@ impl BgLayer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&linear),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: quad_uniform.as_entire_binding(),
                 },
             ],
         });
@@ -321,6 +328,8 @@ impl BgLayer {
             depth,
             quad,
             quad_bind,
+            quad_uniform,
+            quad_brightness: 1.0,
             display_pipeline,
             display,
             loaded: None,
@@ -331,25 +340,13 @@ impl BgLayer {
     /// Writes the last capture as the empty play view shows it (under the guide lanes) into
     /// [`BgLayer::display`].
     pub(crate) fn render_display(&self, encoder: &mut wgpu::CommandEncoder) {
-        let view = self
-            .display
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("bg display"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.display_pipeline);
-        pass.set_bind_group(0, &self.quad_bind, &[]);
-        pass.draw(0..4, 0..1);
+        render_display_target(
+            encoder,
+            &self.display,
+            &self.display_pipeline,
+            &self.quad_bind,
+            "bg display",
+        );
     }
 
     /// The display copy of the capture (`DISPLAY_SIZE`², RGBA8 display values).
@@ -515,12 +512,51 @@ impl BgLayer {
         }
     }
 
+    pub(crate) fn brightness(&self) -> f32 {
+        self.quad_brightness
+    }
+
+    pub(crate) fn set_brightness(&mut self, queue: &wgpu::Queue, brightness: f32) {
+        crate::stage_gpu::write_brightness(
+            queue,
+            &self.quad_uniform,
+            &mut self.quad_brightness,
+            brightness,
+        );
+    }
+
     /// Draws the last capture as the far quad of the stage pass.
     pub(crate) fn draw_quad(&self, pass: &mut wgpu::RenderPass) {
         pass.set_pipeline(&self.quad);
         pass.set_bind_group(0, &self.quad_bind, &[]);
         pass.draw(0..4, 0..1);
     }
+}
+
+pub(crate) fn render_display_target(
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    pipeline: &wgpu::RenderPipeline,
+    bind: &wgpu::BindGroup,
+    label: &str,
+) {
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind, &[]);
+    pass.draw(0..4, 0..1);
 }
 
 fn white() -> Image {
@@ -537,4 +573,24 @@ fn vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bg_quad_shader_validates() {
+        let module = wgpu::naga::front::wgsl::parse_str(include_str!("bg_quad.wgsl")).unwrap();
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+        let names: Vec<_> = module
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert!(names.contains(&"fs_main") && names.contains(&"fs_display"));
+    }
 }

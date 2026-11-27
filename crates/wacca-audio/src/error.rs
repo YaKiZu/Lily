@@ -52,6 +52,8 @@ pub enum Error {
     AwbIdNotFound { awb: String, id: u32 },
     #[error("HCA decode: {0}")]
     Hca(String),
+    #[error("audio decode: {0}")]
+    Audio(String),
     #[error("audio device: {0}")]
     Device(String),
     #[error("{path}: {source}")]

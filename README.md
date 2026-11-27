@@ -1,4 +1,8 @@
-# Lily
+# Lily (v0.3.0 Fork)
+
+> **Windows x64 Release (v0.3.0):** This release targets **Windows 10/11 (64-bit) only** for now. Android APK support is planned to be tested and added in a later update.
+>
+> **Acknowledgements & Transparency:** Huge thanks to **Dennis Yang ([Decycle](https://github.com/Decycle))** for creating the original **[Lily](https://github.com/Decycle/Lily)** project ([MIT License](LICENSE)). This fork was **vibecoded with AI (Google Antigravity & Gemini)** on top of Decycle's work.
 
 Lily is a faithful native reimplementation of the WACCA Reverse (3.07.01) rhythm game, written in Rust. It runs the
 single-player core loop on a PC, ideally with a touchscreen: title → mode → genre → song and difficulty → options →
@@ -28,6 +32,15 @@ real game, driven by injected touch input and recorded ([doc 07](docs/research/0
 Anything inferred rather than measured is marked `UNVERIFIED` in the code and docs. Open items are in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
+## What's New in v0.3.0
+
+- **WACCA Reverse UI/UX fidelity:** pulsing animated halo around the active Genre & Song Select frames with corrected card Z-order, arc-hugging song title/artist plaque, harmonized rim button halos (`GO`/`BACK`/`DIFFICULTY` pink-magenta, light-blue `OPTIONS` with compact icon-above-label layout, purple `EXIT`), uniform rim arrows, and an animated eye-blinking **Lily (`chara001`)** navigator on the Options screen.
+- **Synced BGA monitor & background brightness:** circular-clipped background movie / 3D scene preview inside the Options monitor frame, synced with preview audio, plus seamless video handoff into gameplay and `BG BRIGHT` (`0%–100%`) adjustment.
+- **Community custom charts (`CustomCharts/`):** dedicated **`CUSTOM`** category with strict per-difficulty chart counts (`NORMAL` / `HARD` / `EXPERT` / `INFERNO`), `.mer` chart loading, `.ogg`/`.wav`/`.mp3` audio decoding, `desc.txt`/`meta.toml` metadata, and custom jackets while keeping all custom songs browsable in Song Select.
+- **First-launch player name & Display Options:** dedicated **`ENTER PLAYER NAME`** prompt on first run plus Title-screen **`DISPLAY OPTIONS`** (borderless / fullscreen / windowed mode, resolution selector, VSync toggle, and editable player name).
+- **Windows desktop polish:** **`PERF INFO` defaults to `OFF`** at every launch (still toggleable via Options or `F3`), no background Windows CMD console window (`windows_subsystem = "windows"` and hidden subprocess consoles for `ffmpeg` / `7z`), and a transparent circular **Lily app icon** embedded in `lily.exe` and the window/taskbar.
+- **Platform note:** v0.3.0 is released **for Windows only**; Android builds will be tested and published in a future update.
+
 ## Screenshots
 
 No game images are committed to this repository. To see Lily, run it with your own game files.
@@ -35,12 +48,13 @@ No game images are committed to this repository. To see Lily, run it with your o
 ## Features
 
 - All 395 songs and 1,247 charts of 3.07.01, with genre and song select, sort and filter, preview audio, and jackets.
-- Real note meshes, shaders, hit effects, background movies (optional) and the no-movie background scene.
-- Touch input on a virtual 60 × 4 sensor ring, like the cabinet, with an optional on-screen touch guide. The mouse
-  works as a single finger.
+- Community custom chart support (`CustomCharts/`) with a dedicated `CUSTOM` genre tab and per-difficulty counts.
+- Real note meshes, shaders, hit effects, circular-clipped BGA monitor previews, synced background movies (optional) and the no-movie background scene.
+- Touch input on a virtual 60 × 4 sensor ring, like the cabinet, with an optional on-screen touch guide. The mouse works as a single finger.
 - Menu music and menu sounds from the game's own sound banks, and a pause menu (resume, retry, quit) during play.
-- iPad and Android apps ([ios/README.md](ios/README.md), [android/README.md](android/README.md)).
-- Options: note speed, timing offset with a tap-along TIMING CHECK, mirror, autoplay, and more.
+- First-launch player name entry and **Display Options** (borderless/fullscreen/windowed, resolution, VSync).
+- Multi-platform codebase including iPad and Android targets ([ios/README.md](ios/README.md), [android/README.md](android/README.md)) — *v0.3.0 prebuilt release is Windows x64 only; Android builds will follow after testing*.
+- Options: note speed, timing offset with a tap-along TIMING CHECK, mirror, autoplay, practice speed, background brightness, and more.
 - Results with grade, lamp, judgement counts and fast/late, saved personal bests, rating and Reverse Points.
 
 ## Requirements
@@ -137,6 +151,7 @@ The options screen opens after you pick a song. Settings are saved when you star
 | AUTOPLAY | OFF | Perfect automatic play. It is not saved, and autoplay results are not recorded |
 | PRACTICE | OFF | Practice mode: the song plays at 0.1× to 3.0× (steps of 0.1) with its pitch kept, and the chart follows. For this session only; practice plays are not recorded. Clean from about 0.5× to 2×; grainy below ~0.3× |
 | BG MOVIE | ON | Shows the song's background movie (needs FFmpeg) |
+| BG BRIGHT | 100% | Background movie and playfield scene brightness (`0%` to `100%` in steps of `10%`) |
 | BAR LINES | ON | Measure lines on the playfield, as in the real game |
 | TOUCH GUIDE | OFF (ON on iPad and Android) | Shows the touch area during play: a bright inner circle where it starts (touches nearer the centre do nothing), the 4 depth rings, a line between lanes, and the sensors you are pressing lit up (not in the real game) |
 | TRACKPAD | OFF (macOS only) | Play with the MacBook trackpad as a small touch ring: its centre is the ring's centre and its edges are the rim. The cursor is hidden and locked during a song (pause with Space or Esc to get it back). Turn off three- and four-finger gestures in System Settings → Trackpad → More Gestures while playing, or chords can switch desktops |

@@ -90,6 +90,7 @@ mod tests {
             preview_begin: 0.0,
             preview_seconds: 0.0,
             charts: vec![],
+            custom: false,
         }
     }
 

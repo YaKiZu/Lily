@@ -21,8 +21,6 @@ pub const INTRO: f32 = 0.25;
 
 const CHARA: &str = "CHARACTER/chara000/";
 const BACKDROP: u32 = 0x310c9a;
-/// Message plate text (UMG text colour of `t_coment` on the frame).
-const PLATE_TEXT: u32 = 0x6a0fa0;
 /// `ColorTable` `DecideBtnColor`.
 const START_BTN: u32 = 0xe50485;
 
@@ -30,6 +28,8 @@ const START_BTN: u32 = 0xe50485;
 const COPYRIGHT: &str = "Marvelous Inc. / Supported by HARDCORE TANO*C";
 /// Light grey of the edge texts.
 const EDGE_TEXT: u32 = 0xd8d8f0;
+/// Shown on the left rim of the title screen (independent of workspace `CARGO_PKG_VERSION`).
+pub const DISPLAY_VERSION: &str = "0.3.0";
 
 /// The title screen `t` seconds after it appeared. Any tap starts.
 pub fn view(c: Canvas, t: f32) -> View {
@@ -62,8 +62,8 @@ pub fn view(c: Canvas, t: f32) -> View {
     // Copyright and version along the left rim, reading downwards (attract frame).
     let edge = hex(EDGE_TEXT, 0.85);
     arc_text(&mut p, COPYRIGHT, 480.0, 210.0, 6.3, 6.0, edge);
-    let version = concat!("Ver.", env!("CARGO_PKG_VERSION"));
-    arc_text(&mut p, version, 482.0, 160.0, 9.6, 7.0, edge);
+    let version = format!("Ver.{DISPLAY_VERSION}");
+    arc_text(&mut p, &version, 482.0, 160.0, 9.6, 7.0, edge);
     // The purple light falling on the character's clothes.
     glow(&mut p, [0.0, 90.0], 700.0, [0.5, 0.0, 0.7, 1.0], t);
     // `Kerare` vignette and the dark gradient up from the bottom (`Image_10`, `uT_CM00`).
@@ -86,22 +86,51 @@ pub fn view(c: Canvas, t: f32) -> View {
         0.0,
         WHITE,
     );
-    plate(&mut p);
     start_button(&mut p);
     if t < INTRO {
         let a = 1.0 - t / INTRO;
         p.fill([0.0, 0.0], [1080.0, 1080.0], MID, hex(0x4a10d0, a));
     }
     p.button([0.0, 0.0], [1080.0, 1080.0], Action::Confirm);
-    // Not in the original: re-run first-run setup (add videos, repair).
-    p.text(
-        "SETUP",
-        [0.0, -470.0],
-        14.0,
-        hex(0xffffff, 0.7),
-        Align::Center,
+    // Not in the original: re-run first-run setup (top-left) and open display options (top-right),
+    // styled with symmetric blue rim halos matching the interface buttons.
+    for (offset_deg, label, action) in [
+        (-14.0f32, "SETUP", Action::Setup),
+        (14.0f32, "OPTIONS", Action::DisplayOptions),
+    ] {
+        let wedge_deg = 180.0 + offset_deg;
+        chrome::rim_wedge(&mut p, wedge_deg, 170.0, chrome::MENU_BTN);
+        p.text_turned(
+            label,
+            chrome::rim_point(wedge_deg, chrome::WEDGE_CONTENT_RADIUS, 0.0),
+            14.0,
+            WHITE,
+            offset_deg,
+        );
+        p.button(
+            chrome::rim_point(wedge_deg, chrome::WEDGE_RADIUS, 0.0),
+            [160.0, 90.0],
+            action,
+        );
+    }
+    // Lower-left EXIT button on the 51° rim tab (purple halo, closes the application).
+    chrome::rim_tab(
+        &mut p,
+        chrome::RimTab {
+            degrees: 51.0,
+            width: 170.0,
+            tint: chrome::EXIT_BTN,
+            icon: Icon::Back,
+            icon_size: 32.0,
+            icon_tangent: -24.0,
+            label: "EXIT",
+            label_size: 12.0,
+            label_tangent: 18.0,
+            label_color: WHITE,
+            hitbox: [140.0, 96.0],
+            action: Action::Back,
+        },
     );
-    p.button([0.0, -470.0], [220.0, 70.0], Action::Setup);
     p.circle_mask();
     p.finish()
 }
@@ -253,28 +282,6 @@ fn arc_text(p: &mut Painter, s: &str, r: f32, start: f32, advance: f32, size: f3
     }
 }
 
-/// The lilac message plate (`uT_CMfukidasi00`, angled left end) under the logo.
-fn plate(p: &mut Painter) {
-    p.tex_ex(
-        "uT_CMfukidasi00",
-        [-344.0, 320.0],
-        [860.0, 198.0],
-        [0.0, 0.5],
-        FULL,
-        0.0,
-        hex(0xe4d8ff, 1.0),
-    );
-    let ink = hex(PLATE_TEXT, 1.0);
-    p.text(
-        "Touch the glowing area",
-        [76.0, 299.0],
-        16.0,
-        ink,
-        Align::Center,
-    );
-    p.text("to start!", [76.0, 329.0], 16.0, ink, Align::Center);
-}
-
 /// The glowing START area at the bottom of the rim (the decide wedge of `BP_Circle_menu_btn`).
 fn start_button(p: &mut Painter) {
     // The trapezoid fills the lower half of the texture; drawn twice for the solid pink.
@@ -303,11 +310,105 @@ mod tests {
         assert_eq!(v.hit(c.pt([300.0, -300.0])), Some(Action::Confirm));
         let texts = v.texts();
         assert!(texts.contains(&"START"));
+        assert!(texts.contains(&"SETUP") && texts.contains(&"OPTIONS") && texts.contains(&"EXIT"));
+        assert_eq!(v.hit(c.pt([-105.0, -458.0])), Some(Action::Setup));
+        assert_eq!(v.hit(c.pt([105.0, -458.0])), Some(Action::DisplayOptions));
+        assert_eq!(v.hit(c.pt([0.0, -458.0])), Some(Action::Confirm));
+        assert_eq!(
+            v.hit(c.pt(chrome::rim_point(51.0, chrome::WEDGE_CONTENT_RADIUS, -24.0))),
+            Some(Action::Back)
+        );
+        assert_eq!(
+            v.hit(c.pt(chrome::rim_point(51.0, chrome::WEDGE_CONTENT_RADIUS, 18.0))),
+            Some(Action::Back)
+        );
+        assert_eq!(
+            v.hit(c.pt(chrome::rim_point(51.0, chrome::WEDGE_RADIUS, 0.0))),
+            Some(Action::Back)
+        );
+        assert_eq!(v.hit(c.pt([0.0, 475.0])), Some(Action::Confirm));
+
+        let setup_rect = v
+            .buttons
+            .iter()
+            .find(|(_, a)| *a == Action::Setup)
+            .unwrap()
+            .0;
+        let opts_rect = v
+            .buttons
+            .iter()
+            .find(|(_, a)| *a == Action::DisplayOptions)
+            .unwrap()
+            .0;
+        let exit_rect = v
+            .buttons
+            .iter()
+            .find(|(_, a)| *a == Action::Back)
+            .unwrap()
+            .0;
+        assert!(setup_rect.x + setup_rect.w < opts_rect.x);
+        assert!(exit_rect.y > setup_rect.y + setup_rect.h);
+        assert!(exit_rect.x + exit_rect.w < c.pt([-150.0, 475.0])[0]);
+        // Symmetric top blue halos (SETUP/OPTIONS) and bottom-left EXIT purple halo reach CIRCLE_R.
+        let center = c.pt([0.0, 0.0]);
+        let setup_center = [
+            setup_rect.x + setup_rect.w / 2.0,
+            setup_rect.y + setup_rect.h / 2.0,
+        ];
+        let opts_center = [
+            opts_rect.x + opts_rect.w / 2.0,
+            opts_rect.y + opts_rect.h / 2.0,
+        ];
+        assert!(((setup_center[0] - center[0]) + (opts_center[0] - center[0])).abs() < 1e-2);
+        assert!((setup_center[1] - opts_center[1]).abs() < 1e-2);
+        let scale = c.ring().scale;
+        let wedge_rects = |wanted_tint| -> Vec<wacca_render::layout::Rect> {
+            v.items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Image {
+                        key, rect, tint, ..
+                    } if key.ends_with("uT_CMbtn005")
+                        && rect.w / scale < 250.0
+                        && *tint == wanted_tint =>
+                    {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let blue_wedges = wedge_rects(chrome::MENU_BTN);
+        let purple_wedges = wedge_rects(chrome::EXIT_BTN);
+        assert_eq!(blue_wedges.len(), 2);
+        assert_eq!(purple_wedges.len(), 1);
+        for w in blue_wedges.iter().chain(purple_wedges.iter()) {
+            let r = (w.x + w.w / 2.0 - center[0]).hypot(w.y + w.h / 2.0 - center[1]) / scale;
+            assert!((r - chrome::WEDGE_RADIUS).abs() < 1e-2);
+            assert!(r + chrome::WEDGE_HEIGHT / 2.0 >= crate::canvas::CIRCLE_R);
+        }
+        assert_eq!(
+            v.hit(c.pt(chrome::rim_point(166.0, chrome::WEDGE_CONTENT_RADIUS, 0.0))),
+            Some(Action::Setup)
+        );
+        assert_eq!(
+            v.hit(c.pt(chrome::rim_point(194.0, chrome::WEDGE_CONTENT_RADIUS, 0.0))),
+            Some(Action::DisplayOptions)
+        );
         assert!(
             texts
                 .iter()
                 .all(|t| !t.contains("CREDIT") && !t.contains("COIN"))
         );
+        assert!(
+            texts
+                .iter()
+                .all(|t| !t.contains("glowing area") && !t.contains("to start"))
+        );
+        assert!(!v.items.iter().any(|i| matches!(
+            i,
+            Item::Image { key, .. } if key.contains("uT_CMfukidasi00")
+        )));
     }
 
     #[test]
@@ -399,6 +500,6 @@ mod tests {
         assert_eq!(turned.len(), 2);
         assert!(turned.iter().all(|a| (a - 90.0).abs() < 2.0), "{turned:?}");
         let texts = view(Canvas::fit(1080.0, 1920.0), 1.0).texts().concat();
-        assert!(texts.contains("HARDCORETANO*C") && texts.contains("Ver."));
+        assert!(texts.contains("HARDCORETANO*C") && texts.contains("Ver.0.3.0"));
     }
 }

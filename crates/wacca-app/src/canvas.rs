@@ -322,6 +322,17 @@ impl Painter {
         self.layer(at).fill(rect, color);
     }
 
+    /// Convex polygon in design coordinates, mapped onto the screen ring (or side band).
+    pub fn poly(&mut self, points: &[[f32; 2]], color: Rgba) {
+        if points.len() < 3 {
+            return;
+        }
+        let anchor_y = points.iter().map(|p| p[1]).sum::<f32>() / points.len() as f32;
+        let m = self.c.place([0.0, anchor_y]);
+        let mapped = points.iter().map(|&pt| m.pt(pt)).collect();
+        self.layer([0.0, anchor_y]).poly(mapped, vec![color]);
+    }
+
     pub fn jacket(&mut self, key: &str, at: [f32; 2], side: f32) {
         let rect = self.c.rect(at, [side, side], MID);
         self.layer(at).items.push(Item::Jacket {
@@ -636,8 +647,8 @@ mod tests {
             let views = [
                 crate::title::view(c, 1.0),
                 crate::mode::view(c, 1.0, &who),
-                crate::category::view(c, &l, 0, 0.0, &save, &who),
-                crate::select_ui::view(c, &l, 0.0, &save, &who),
+                crate::category::view(c, &l, 0, 0.0, 0.0, &save, &who),
+                crate::select_ui::view(c, &l, 0.0, 0.0, &save, &who),
                 crate::options::view(
                     c,
                     &menus,
@@ -645,6 +656,12 @@ mod tests {
                     &l,
                     &save,
                     &who,
+                    (false, 0.0),
+                ),
+                crate::display_options::view(
+                    c,
+                    &crate::display_options::DisplayMenu::default(),
+                    &Settings::default(),
                     false,
                 ),
             ];

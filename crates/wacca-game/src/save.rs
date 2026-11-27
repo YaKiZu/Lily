@@ -58,8 +58,60 @@ impl Default for SaveData {
     }
 }
 
+pub const BG_BRIGHTNESS_MIN: u8 = 0;
+pub const BG_BRIGHTNESS_MAX: u8 = 100;
+pub const BG_BRIGHTNESS_STEP: u8 = 10;
+pub const BG_BRIGHTNESS_DEFAULT: u8 = 100;
+pub const DEFAULT_PLAYER_NAME: &str = "PLAYER";
+pub const MAX_PLAYER_NAME_LEN: usize = 16;
+
+/// Trims outer whitespace, strips control characters, caps length to [`MAX_PLAYER_NAME_LEN`],
+/// and falls back to [`DEFAULT_PLAYER_NAME`] when empty.
+pub fn sanitize_player_name(raw: &str) -> String {
+    let trimmed: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PLAYER_NAME_LEN)
+        .collect();
+    if trimmed.is_empty() {
+        DEFAULT_PLAYER_NAME.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// Window / fullscreen presentation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DisplayMode {
+    #[default]
+    Borderless,
+    Fullscreen,
+    Windowed,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn normal_speed() -> f32 {
     1.0
+}
+
+fn default_bg_brightness() -> u8 {
+    BG_BRIGHTNESS_DEFAULT
+}
+
+/// Clamps and rounds `percent` to the nearest 10% step in `0..=100`.
+pub fn clamp_bg_brightness(percent: u8) -> u8 {
+    let rounded = (u16::from(percent) + 5) / 10 * 10;
+    rounded.clamp(u16::from(BG_BRIGHTNESS_MIN), u16::from(BG_BRIGHTNESS_MAX)) as u8
+}
+
+/// Video and playfield background brightness multiplier `0.0..=1.0` for `percent`.
+pub fn bg_brightness_factor(percent: u8) -> f32 {
+    f32::from(clamp_bg_brightness(percent)) / 100.0
 }
 
 /// Play options. Minimal for now; unknown keys survive in `extra`.
@@ -74,6 +126,9 @@ pub struct Settings {
     pub bonus_effect: bool,
     /// Background movie on/off (`BackMovieSettingTable`, 06-visuals §1).
     pub background_video: bool,
+    /// Background movie brightness percentage (`10..=100` in steps of `10`, default `100`).
+    #[serde(default = "default_bg_brightness")]
+    pub background_brightness: u8,
     /// Measure lines on the playfield (`BarLineTable`; on by default, as in real guest play per E2 frames).
     pub bar_lines: bool,
     /// Depth-ring guides and pressed-sensor highlight for touchscreens (not in the real game).
@@ -81,6 +136,8 @@ pub struct Settings {
     /// macOS: the trackpad's fingers are touches on the ring during play (not in the real game).
     pub trackpad_touch: bool,
     /// The performance overlay (frame times, missed frames, audio drift; F3 toggles it too).
+    /// Always starts `OFF` on launch and is never persisted across runs.
+    #[serde(skip)]
     pub perf_info: bool,
     /// Practice mode: song speed (1.0 = normal; pitch kept). For this session only, like
     /// autoplay: never saved, and plays at another speed are not recorded.
@@ -88,10 +145,23 @@ pub struct Settings {
     pub practice_speed: f32,
     /// Name on the results screen's player plate (the game shows the card's user name).
     pub player_name: String,
+    /// Whether the player has completed the initial name prompt (always `true` when an older save
+    /// already customized `player_name`).
+    #[serde(default)]
+    pub player_name_configured: bool,
     /// Title line above the plate (the game's earned titles; empty = none).
     pub player_title: String,
     /// Show the arcade's menu countdowns and advance when they run out (off in this home build).
     pub menu_timers: bool,
+    /// Desktop presentation mode (`borderless`, `fullscreen`, or `windowed`).
+    #[serde(default)]
+    pub display_mode: DisplayMode,
+    /// Physical desktop resolution `[width, height]` (`None` = `AUTO` / native).
+    #[serde(default)]
+    pub resolution: Option<[u32; 2]>,
+    /// Vertical sync (`ON` / `OFF`, default `ON`).
+    #[serde(default = "default_true")]
+    pub vsync: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -104,17 +174,31 @@ impl Default for Settings {
             mirror: false,
             bonus_effect: true,
             background_video: true,
+            background_brightness: BG_BRIGHTNESS_DEFAULT,
             bar_lines: true,
             // On by default on tablets (iPad, Android), where nothing else shows the touch area.
             touch_guide: cfg!(any(target_os = "ios", target_os = "android")),
             trackpad_touch: false,
             perf_info: false,
             practice_speed: 1.0,
-            player_name: "PLAYER".to_string(),
+            player_name: DEFAULT_PLAYER_NAME.to_string(),
+            player_name_configured: false,
             player_title: String::new(),
             menu_timers: false,
+            display_mode: DisplayMode::Borderless,
+            resolution: None,
+            vsync: true,
             extra: Map::new(),
         }
+    }
+}
+
+impl Settings {
+    /// Returns `true` when the player has completed the initial player-name prompt, or when an
+    /// existing save already stored a customized name other than [`DEFAULT_PLAYER_NAME`].
+    pub fn has_configured_player_name(&self) -> bool {
+        self.player_name_configured
+            || sanitize_player_name(&self.player_name) != DEFAULT_PLAYER_NAME
     }
 }
 
@@ -274,7 +358,8 @@ fn read_file(path: &Path) -> Result<Option<SaveData>, SaveError> {
         Err(e) => return Err(io_err(path)(e)),
     };
     match serde_json::from_slice::<SaveData>(&bytes) {
-        Ok(save) => {
+        Ok(mut save) => {
+            save.settings.player_name_configured = save.settings.has_configured_player_name();
             if save.version > SAVE_VERSION {
                 log::warn!(
                     "{}: save version {} is newer than {SAVE_VERSION}",
@@ -486,14 +571,52 @@ mod tests {
     fn background_video_setting_persists_and_defaults_on() {
         let old: Settings = serde_json::from_str(r#"{"noteSpeed": 3.0}"#).unwrap();
         assert!(old.background_video);
+        assert_eq!(old.background_brightness, 100);
         assert_eq!(old.player_name, "PLAYER");
         let off = Settings {
             background_video: false,
+            background_brightness: 40,
             ..Settings::default()
         };
         let json = serde_json::to_string(&off).unwrap();
         assert!(json.contains(r#""backgroundVideo":false"#));
+        assert!(json.contains(r#""backgroundBrightness":40"#));
         assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), off);
+    }
+
+    #[test]
+    fn bg_brightness_clamps_and_snaps_to_tens() {
+        assert_eq!(clamp_bg_brightness(0), 0);
+        assert_eq!(clamp_bg_brightness(4), 0);
+        assert_eq!(clamp_bg_brightness(5), 10);
+        assert_eq!(clamp_bg_brightness(10), 10);
+        assert_eq!(clamp_bg_brightness(54), 50);
+        assert_eq!(clamp_bg_brightness(55), 60);
+        assert_eq!(clamp_bg_brightness(100), 100);
+        assert_eq!(clamp_bg_brightness(255), 100);
+        assert_eq!(bg_brightness_factor(0), 0.0);
+        assert!((bg_brightness_factor(30) - 0.3).abs() < 1e-6);
+        assert!((bg_brightness_factor(100) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn display_settings_default_and_round_trip() {
+        let old: Settings = serde_json::from_str(r#"{"noteSpeed": 3.0}"#).unwrap();
+        assert_eq!(old.display_mode, DisplayMode::Borderless);
+        assert_eq!(old.resolution, None);
+        assert!(old.vsync);
+
+        let custom = Settings {
+            display_mode: DisplayMode::Fullscreen,
+            resolution: Some([1920, 1080]),
+            vsync: false,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        assert!(json.contains(r#""displayMode":"fullscreen""#));
+        assert!(json.contains(r#""resolution":[1920,1080]"#));
+        assert!(json.contains(r#""vsync":false"#));
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), custom);
     }
 
     #[test]
@@ -506,6 +629,20 @@ mod tests {
         assert!(!json.contains("practice"), "{json}");
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.practice_speed, 1.0);
+    }
+
+    #[test]
+    fn perf_info_starts_off_and_is_never_saved() {
+        let on = Settings {
+            perf_info: true,
+            ..Settings::default()
+        };
+        assert!(!Settings::default().perf_info);
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(!json.contains("perfInfo"), "{json}");
+        let back: Settings =
+            serde_json::from_str(r#"{"perfInfo": true, "noteSpeed": 3.0}"#).unwrap();
+        assert!(!back.perf_info);
     }
 
     #[test]
@@ -588,6 +725,62 @@ mod tests {
         let path = dir.join("save.json");
         fs::write(&path, b"garbage").unwrap();
         assert_eq!(load(&path).unwrap(), SaveData::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn player_name_sanitizes_trims_clamps_and_defaults_when_empty() {
+        assert_eq!(sanitize_player_name("  "), "PLAYER");
+        assert_eq!(sanitize_player_name("\n\t"), "PLAYER");
+        assert_eq!(sanitize_player_name("  Yakichi  "), "Yakichi");
+        assert_eq!(
+            sanitize_player_name("12345678901234567890"),
+            "1234567890123456"
+        );
+        assert_eq!(sanitize_player_name("A\x07B"), "AB");
+    }
+
+    #[test]
+    fn player_name_configured_backwards_compatibility_and_defaults() {
+        let dir = temp_dir("player-name-compat");
+
+        // Legacy save without playerName or playerNameConfigured -> prompt required on startup.
+        let minimal_path = dir.join("minimal.json");
+        fs::write(&minimal_path, br#"{"settings":{"noteSpeed":3.5}}"#).unwrap();
+        let minimal = load(&minimal_path).unwrap();
+        assert_eq!(minimal.settings.player_name, "PLAYER");
+        assert!(!minimal.settings.player_name_configured);
+        assert!(!minimal.settings.has_configured_player_name());
+
+        // Legacy save with default "PLAYER" and no flag -> still prompts on startup.
+        let default_name_path = dir.join("default_name.json");
+        fs::write(
+            &default_name_path,
+            br#"{"settings":{"playerName":"PLAYER"}}"#,
+        )
+        .unwrap();
+        let default_name = load(&default_name_path).unwrap();
+        assert!(!default_name.settings.player_name_configured);
+        assert!(!default_name.settings.has_configured_player_name());
+
+        // Existing save with custom name and no flag -> treated as already configured.
+        let custom_path = dir.join("custom.json");
+        fs::write(&custom_path, br#"{"settings":{"playerName":"YaKiZu"}}"#).unwrap();
+        let custom = load(&custom_path).unwrap();
+        assert_eq!(custom.settings.player_name, "YaKiZu");
+        assert!(custom.settings.player_name_configured);
+        assert!(custom.settings.has_configured_player_name());
+
+        // Explicit flag after accepting default "PLAYER" -> skips prompt on next launches.
+        let skipped_path = dir.join("confirmed_default.json");
+        let mut skipped = SaveData::default();
+        skipped.settings.player_name_configured = true;
+        save(&skipped_path, &skipped).unwrap();
+        let reloaded = load(&skipped_path).unwrap();
+        assert_eq!(reloaded.settings.player_name, "PLAYER");
+        assert!(reloaded.settings.player_name_configured);
+        assert!(reloaded.settings.has_configured_player_name());
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

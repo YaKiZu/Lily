@@ -17,6 +17,8 @@ pub struct Paths {
     pub assets: PathBuf,
     /// Converted data (`songs.json`, `ui/`, `jackets/`, `fonts/`).
     pub data: PathBuf,
+    /// Community custom charts folder (`CustomCharts/`).
+    pub custom_charts: PathBuf,
     /// Save file (`None`: nowhere to save).
     pub save: Option<PathBuf>,
     /// Where first-run setup writes `assets/` and `data/`.
@@ -28,6 +30,7 @@ pub struct Paths {
 pub struct Inputs<'a> {
     pub assets: Option<&'a Path>,
     pub data: Option<&'a Path>,
+    pub custom_charts: Option<&'a Path>,
     pub save: Option<&'a Path>,
     /// `--portable`.
     pub portable_flag: bool,
@@ -56,9 +59,13 @@ pub fn resolve(i: &Inputs) -> Paths {
         None => i.appdata.map(save::save_path_in),
     };
     let setup_root = sibling_root(&assets, &data).unwrap_or(base);
+    let custom_charts = i
+        .custom_charts
+        .map_or_else(|| setup_root.join("CustomCharts"), Path::to_path_buf);
     Paths {
         assets,
         data,
+        custom_charts,
         save,
         setup_root,
     }
@@ -112,6 +119,7 @@ mod tests {
         });
         assert_eq!(r.assets, p("C:/W").join("assets"));
         assert_eq!(r.data, p("C:/W").join("data"));
+        assert_eq!(r.custom_charts, p("C:/W").join("CustomCharts"));
         assert_eq!(r.save, Some(save::save_path_in(Path::new("C:/AD"))));
         assert_eq!(r.setup_root, exe);
     }
@@ -164,6 +172,13 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(r.setup_root, p("D:/G"));
+        assert_eq!(r.custom_charts, p("D:/G").join("CustomCharts"));
+        let r = resolve(&Inputs {
+            custom_charts: Some(Path::new("E:/Packs")),
+            exe_dir: Some(&exe),
+            ..Default::default()
+        });
+        assert_eq!(r.custom_charts, p("E:/Packs"));
         let r = resolve(&Inputs {
             data: Some(Path::new("D:/X")),
             exe_dir: Some(&exe),

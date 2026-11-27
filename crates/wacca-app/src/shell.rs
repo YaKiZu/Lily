@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use wacca_audio::{BgmBank, DEFAULT_SE_SET, HitSounds, Player, SeBank};
 use wacca_game::grade::PlayResult;
-use wacca_game::save::{self, SaveData};
+use wacca_game::save::{self, DisplayMode, SaveData, Settings};
 use wacca_game::{points, rating};
 use wacca_render::layout::{Rect, playfield_viewport};
 use wacca_render::menu_bg::MenuBackdrop;
@@ -18,7 +18,7 @@ use wacca_render::{
     BgFrame, JudgeSprite, MeshVertex, Renderer, Sprite, SpriteSheet, Stage, Vertex,
 };
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent,
 };
@@ -28,12 +28,19 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::canvas::{Canvas, ease};
 use crate::chrome::{self, Player as Plate};
+use crate::custom_charts::CustomRegistry;
+use crate::display_options::{
+    self, clean_resolution, effective_display_mode, is_vsync_mode, monitor_resolutions,
+    pick_video_mode, select_present_mode,
+};
 use crate::gesture::{Gesture, Pointer, Scroller};
 use crate::menu::Menu;
 use crate::menu_audio::{self, MenuMusic, MenuSounds};
 use crate::pacer::Pacer;
 use crate::perf::{Drift, Perf};
-use crate::play::{PlayOptions, PlaySpec, PlayState, VideoSetup, load_chart, movie_path};
+use crate::play::{
+    PlayOptions, PlaySpec, PlayState, PreloadedAudio, VideoSetup, load_chart, movie_path,
+};
 use crate::results::Summary;
 use crate::screen::{self, Event, Next, Screen};
 use crate::select::SongList;
@@ -42,8 +49,8 @@ use crate::setup_flow::{Input, Reason, Step};
 use crate::setup_task::{Exit, SetupRun};
 use crate::ui::{Action, Item, View, WHITE};
 use crate::{
-    calibrate, category, hud, jacket, mode, options, play, preview, record, results, select_ui,
-    setup_task, setup_ui, title, wipe,
+    calibrate, category, hud, jacket, mode, name_prompt, options, play, preview, record, results,
+    select_ui, setup_task, setup_ui, title, wipe,
 };
 
 /// Contact id used for the mouse (touch ids come from the OS).
@@ -51,6 +58,37 @@ const MOUSE_ID: u64 = u64::MAX;
 /// Pointer ids of trackpad fingers ([`crate::trackpad`]): this plus the finger's id.
 const TRACKPAD_ID: u64 = 1 << 40;
 const SPEED_STEP: f64 = 0.5;
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+/// Decodes the embedded 512×512 PNG application icon into `(rgba, width, height)`.
+fn decode_app_icon_rgba() -> Result<(Vec<u8>, u32, u32), image::ImageError> {
+    let img =
+        image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((img.into_raw(), w, h))
+}
+
+fn load_window_icon() -> Option<winit::window::Icon> {
+    let (rgba, w, h) = match decode_app_icon_rgba() {
+        Ok(decoded) => decoded,
+        Err(err) => {
+            log::warn!("failed to decode embedded application icon: {err}");
+            return None;
+        }
+    };
+    let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
+        log::warn!("embedded application icon buffer size mismatch ({w}x{h})");
+        return None;
+    };
+    let scaled = image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Lanczos3);
+    match winit::window::Icon::from_rgba(scaled.into_raw(), 256, 256) {
+        Ok(icon) => Some(icon),
+        Err(err) => {
+            log::warn!("failed to build winit window icon: {err}");
+            None
+        }
+    }
+}
 /// Time constant of the wheel scroll easing (s).
 const WHEEL_TAU: f32 = 0.07;
 
@@ -87,6 +125,8 @@ pub struct SetupStart {
 pub struct Setup {
     pub assets: PathBuf,
     pub data: PathBuf,
+    pub custom_charts: PathBuf,
+    pub custom: CustomRegistry,
     /// `None` until the game files are set up.
     pub bgm: Option<BgmBank>,
     /// The one output device, opened for the app's lifetime (preview and play share it).
@@ -115,6 +155,7 @@ pub struct Setup {
 
 pub fn run(setup: Setup, fonts: Fonts) -> Result<(), ShellError> {
     let data = setup.data.clone();
+    let custom_jackets = setup.custom.jackets().clone();
     let mut app = App {
         s: setup,
         fonts: Some(fonts),
@@ -139,7 +180,7 @@ pub fn run(setup: Setup, fonts: Fonts) -> Result<(), ShellError> {
         cursor: None,
         mouse_down: false,
         alt: false,
-        images: Images::new(data),
+        images: Images::new(data, custom_jackets),
         wheel: 0.0,
         last_frame: None,
         error: None,
@@ -152,6 +193,7 @@ pub fn run(setup: Setup, fonts: Fonts) -> Result<(), ShellError> {
         notes: Vec::new(),
         stage: Stage::default(),
         monitor: None,
+        monitor_video: None,
         setup: None,
     };
     #[cfg(target_os = "android")]
@@ -180,6 +222,8 @@ struct Gfx {
     backdrop: Option<MenuBackdrop>,
     /// Clock of the backdrop material (`View.GameTime`).
     started: Instant,
+    /// Supported surface present modes cached from adapter capabilities.
+    present_modes: Vec<wgpu::PresentMode>,
     /// Present mode and frame latency (for the perf overlay).
     mode: String,
     /// Seconds per refresh of the window's monitor (0 = unknown).
@@ -195,7 +239,12 @@ struct DrawTimes {
 
 impl Gfx {
     /// `ui_dir`: exported UI/Vfx textures (`data/ui`) for the playfield sprites.
-    fn new(window: Arc<Window>, fonts: Fonts, ui_dir: &Path) -> Result<Self, ShellError> {
+    fn new(
+        window: Arc<Window>,
+        fonts: Fonts,
+        ui_dir: &Path,
+        settings: &Settings,
+    ) -> Result<Self, ShellError> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let surface = instance.create_surface(window.clone()).map_err(gfx_err)?;
         let power_preference = wgpu::PowerPreference::from_env().unwrap_or_default();
@@ -215,15 +264,9 @@ impl Gfx {
             .ok_or_else(|| gfx_err("surface not supported by adapter"))?;
         let caps = surface.get_capabilities(&adapter);
         log::info!("present modes: {:?}", caps.present_modes);
-        // Vsync by default (paced, see `pacer`). Immediate trades tearing and an uncapped GPU
-        // (~400 fps measured) for frames that never wait for the display.
-        config.present_mode = if std::env::var("WACCA_PRESENT").as_deref() == Ok("immediate")
-            && caps.present_modes.contains(&wgpu::PresentMode::Immediate)
-        {
-            wgpu::PresentMode::Immediate
-        } else {
-            wgpu::PresentMode::AutoVsync
-        };
+        let env_present = std::env::var("WACCA_PRESENT").ok();
+        config.present_mode =
+            select_present_mode(settings.vsync, &caps.present_modes, env_present.as_deref());
         surface.configure(&device, &config);
         let mode = format!(
             "{:?}, latency {}",
@@ -260,9 +303,45 @@ impl Gfx {
             text,
             backdrop,
             started: Instant::now(),
+            present_modes: caps.present_modes,
             mode,
             period,
         })
+    }
+
+    fn apply_display(&mut self, settings: &Settings, cli_windowed: bool) -> bool {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        apply_window_settings(&self.window, settings, cli_windowed);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let _ = cli_windowed;
+
+        let env_present = std::env::var("WACCA_PRESENT").ok();
+        let mode = select_present_mode(settings.vsync, &self.present_modes, env_present.as_deref());
+        let size = self.window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            (self.config.width, self.config.height) = (size.width, size.height);
+        }
+        self.config.present_mode = mode;
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
+        self.period = self
+            .window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map_or(0.0, |mhz| 1000.0 / f64::from(mhz));
+        self.mode = format!(
+            "{:?}, latency {}",
+            self.config.present_mode, self.config.desired_maximum_frame_latency
+        );
+        log::info!(
+            "display applied: {}x{}, {}{}",
+            self.config.width,
+            self.config.height,
+            self.mode,
+            if cli_windowed { " (--windowed)" } else { "" }
+        );
+        is_vsync_mode(mode)
     }
 
     fn size(&self) -> [f32; 2] {
@@ -324,7 +403,7 @@ impl Gfx {
         &mut self,
         frame: wgpu::SurfaceTexture,
         (scene, notes, stage): (&[Vertex], &[MeshVertex], &Stage),
-        (view, monitor): (&View, Option<&BgFrame>),
+        (view, monitor): (&View, MonitorDraw<'_>),
         images: &mut Images,
     ) -> DrawTimes {
         let t1 = Instant::now();
@@ -338,8 +417,14 @@ impl Gfx {
         let size = [self.config.width, self.config.height];
         self.renderer
             .render_with_notes(&mut encoder, &target, size, scene, notes, stage);
-        if let Some(frame) = monitor {
-            self.renderer.render_background_display(&mut encoder, frame);
+        match monitor {
+            MonitorDraw::Static(frame) => {
+                self.renderer.render_background_display(&mut encoder, frame);
+            }
+            MonitorDraw::Video => {
+                self.renderer.render_video_display(&mut encoder);
+            }
+            MonitorDraw::None => {}
         }
         if let (Some(rect), Some(b)) = (view.backdrop, &self.backdrop) {
             let t = self.started.elapsed().as_secs_f32();
@@ -441,6 +526,7 @@ enum Folder {
 #[derive(Debug)]
 struct Images {
     data: PathBuf,
+    custom_jackets: HashMap<String, PathBuf>,
     tried: HashSet<String>,
     loader: jacket::Loader,
     /// Images uploaded so far and the UI-thread time that took.
@@ -449,18 +535,29 @@ struct Images {
 }
 
 impl Images {
-    fn new(data: PathBuf) -> Self {
-        Self {
+    fn new(data: PathBuf, custom_jackets: HashMap<String, PathBuf>) -> Self {
+        let mut me = Self {
             data,
+            custom_jackets,
             tried: HashSet::new(),
             loader: jacket::Loader::spawn(),
             loads: 0,
             spent: std::time::Duration::ZERO,
+        };
+        for key in options::CHARA_TEXTURES {
+            me.ensure(key, Folder::Ui);
         }
+        me
     }
 
     fn ensure(&mut self, key: &str, folder: Folder) {
         if key.is_empty() || !self.tried.insert(key.to_string()) {
+            return;
+        }
+        if matches!(folder, Folder::Jackets) && key.starts_with("custom/") {
+            if let Some(path) = self.custom_jackets.get(key) {
+                self.loader.request(key, path.clone());
+            }
             return;
         }
         let dir = match folder {
@@ -492,6 +589,8 @@ struct PreviewPlayer {
     since: Option<Instant>,
     /// The preview loaded into the player.
     window: Option<preview::Window>,
+    /// Source currently loaded inside [`Setup::player`] (transferable on `GO`).
+    loaded: Option<PreloadedAudio>,
     /// Starting failed for this song; do not retry every frame.
     failed: bool,
     /// Song id → BGM cue (from its chart header).
@@ -504,9 +603,19 @@ impl PreviewPlayer {
             player.pause();
         }
         self.song = None;
+        self.loaded = None;
     }
 
-    fn update(&mut self, s: &Setup) {
+    /// Pauses any running preview and hands back the loaded source identifier for play reuse.
+    fn stop_for_play(&mut self, player: &Player) -> Option<PreloadedAudio> {
+        if self.window.take().is_some() {
+            player.pause();
+        }
+        self.song = None;
+        self.loaded.take()
+    }
+
+    fn update(&mut self, s: &Setup, immediate: bool) {
         let song = s.menu.list.current();
         let id = song.map(|s| s.id);
         if id != self.song {
@@ -516,13 +625,17 @@ impl PreviewPlayer {
             self.failed = false;
         }
         let Some(song) = song else { return };
-        let rested = self
-            .since
-            .is_some_and(|t| t.elapsed().as_secs_f64() >= preview::DEBOUNCE_SECS);
+        let rested = immediate
+            || self
+                .since
+                .is_some_and(|t| t.elapsed().as_secs_f64() >= preview::DEBOUNCE_SECS);
         if self.window.is_none() && !self.failed && rested {
             let w = preview::Window::new(song.preview_begin, song.preview_seconds);
             match self.start(s, song, w) {
-                Ok(()) => self.window = Some(w),
+                Ok(src) => {
+                    self.window = Some(w);
+                    self.loaded = Some(src);
+                }
                 Err(e) => {
                     log::warn!("preview of {}: {e}", song.folder);
                     self.failed = true;
@@ -546,7 +659,21 @@ impl PreviewPlayer {
         s: &Setup,
         song: &wacca_game::catalog::Song,
         w: preview::Window,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<PreloadedAudio, Box<dyn std::error::Error>> {
+        let player = &s.player;
+        if let Some(audio_path) = s.custom.audio_path(song.id) {
+            player.load(Box::new(wacca_audio::open_audio_file(audio_path)?))?;
+            player.seek(w.begin)?;
+            player.set_volume(0.0);
+            player.play();
+            log::debug!(
+                "preview {} from {:.1} s for {:.1} s",
+                audio_path.display(),
+                w.begin,
+                w.len
+            );
+            return Ok(PreloadedAudio::File(audio_path.to_path_buf()));
+        }
         let cue = match self.cues.get(&song.id) {
             Some(c) => c.clone(),
             None => {
@@ -557,14 +684,13 @@ impl PreviewPlayer {
                 cue
             }
         };
-        let player = &s.player;
         let bgm = s.bgm.as_ref().ok_or("no BGM bank")?;
         player.load(Box::new(bgm.open_cue(&cue)?))?;
         player.seek(w.begin)?;
         player.set_volume(0.0);
         player.play();
         log::debug!("preview {cue} from {:.1} s for {:.1} s", w.begin, w.len);
-        Ok(())
+        Ok(PreloadedAudio::Cue(cue))
     }
 }
 
@@ -645,24 +771,251 @@ struct App {
     notes: Vec<MeshVertex>,
     /// 3D stage (guide lanes, hold ribbons, chevrons), reused every frame.
     stage: Stage,
-    /// The final check's live monitor (charts without a movie).
+    /// The final check's live monitor (static background scene fallback / `BG MOVIE = OFF`).
     monitor: Option<options::Monitor>,
+    /// Looping BGA preview decoder on [`Screen::Options`] when `BG MOVIE = ON`.
+    monitor_video: Option<MonitorVideo>,
     /// First-run setup while [`Screen::Setup`] shows.
     setup: Option<SetupRun>,
 }
 
+enum MonitorDraw<'a> {
+    None,
+    Static(&'a BgFrame),
+    Video,
+}
+
+#[derive(Debug)]
+struct MonitorVideo {
+    song_id: u32,
+    difficulty: wacca_chart::Difficulty,
+    path: PathBuf,
+    play_size: u32,
+    player: Option<wacca_video::VideoPlayer>,
+    started: Instant,
+    start_secs: f64,
+    shown_index: Option<u64>,
+    uploaded: bool,
+    failed: bool,
+}
+
+fn preview_start_secs(
+    song_id: u32,
+    song_preview_begin: f64,
+    song_preview_seconds: f64,
+    preview_song: Option<u32>,
+    preview_window: Option<preview::Window>,
+    audio_pos: f64,
+) -> f64 {
+    let base = preview::Window::new(song_preview_begin, song_preview_seconds).begin;
+    if preview_song == Some(song_id)
+        && let Some(w) = preview_window
+        && audio_pos.is_finite()
+        && audio_pos >= w.begin
+        && audio_pos + 1.0 < w.begin + w.len
+    {
+        return audio_pos;
+    }
+    base
+}
+
+impl MonitorVideo {
+    fn matches(
+        &self,
+        song_id: u32,
+        difficulty: wacca_chart::Difficulty,
+        path: &Path,
+        play_size: u32,
+    ) -> bool {
+        self.song_id == song_id
+            && self.difficulty == difficulty
+            && self.path == path
+            && self.play_size == play_size
+    }
+}
+
 impl App {
-    /// Runs the final check's live monitor while it shows a chart without a movie.
+    fn clear_monitor(&mut self) {
+        self.monitor = None;
+        self.monitor_video = None;
+    }
+
+    fn exit_app(&mut self, event_loop: &ActiveEventLoop) {
+        self.clear_monitor();
+        self.preview.stop(&self.s.player);
+        self.play = None;
+        event_loop.exit();
+    }
+
+    fn take_monitor_video(
+        &mut self,
+        movie_path: Option<&Path>,
+        play_size: u32,
+    ) -> Option<wacca_video::VideoPlayer> {
+        self.monitor = None;
+        let mv = self.monitor_video.take()?;
+        let want = movie_path?;
+        (!mv.failed && mv.path == want && mv.play_size == play_size)
+            .then_some(mv.player)
+            .flatten()
+    }
+
+    fn monitor_has_video(&self) -> bool {
+        self.screen == Screen::Options
+            && self
+                .monitor_video
+                .as_ref()
+                .is_some_and(|mv| !mv.failed && mv.uploaded)
+    }
+
+    /// Runs the final check's live preview monitor: looping BGA video when `BG MOVIE` is ON
+    /// and the chart has a movie, otherwise the chart's playfield background scene.
     fn update_monitor(&mut self, dt: f32) {
-        let chart = self.s.menu.list.chart();
-        let song = chart
-            .filter(|(_, c)| self.screen == Screen::Options && c.movie.is_none())
-            .map(|(s, _)| options::bpm_of(&s.bpm));
+        if self.screen != Screen::Options {
+            self.clear_monitor();
+            return;
+        }
+        let Some((song_id, difficulty, bpm, preview_begin, preview_seconds, movie_name)) =
+            self.s.menu.list.chart().map(|(s, c)| {
+                (
+                    s.id,
+                    c.difficulty,
+                    options::bpm_of(&s.bpm),
+                    s.preview_begin,
+                    s.preview_seconds,
+                    c.movie.clone(),
+                )
+            })
+        else {
+            self.clear_monitor();
+            return;
+        };
+        let want_movie = if self.s.menu.settings.background_video {
+            self.s
+                .ffmpeg
+                .as_ref()
+                .zip(movie_path(&self.s.assets, movie_name.as_deref()))
+        } else {
+            None
+        };
+        let play_size = self
+            .gfx
+            .as_ref()
+            .map_or(1080, |g| {
+                let [w, h] = g.size();
+                w.min(h).round() as u32
+            })
+            .max(2);
+        match want_movie {
+            Some((ffmpeg, path)) => {
+                let need_new = self
+                    .monitor_video
+                    .as_ref()
+                    .is_none_or(|mv| !mv.matches(song_id, difficulty, &path, play_size));
+                if need_new {
+                    // Stop any active preview ffmpeg child before opening the new stream.
+                    self.monitor_video = None;
+                    let start_secs = preview_start_secs(
+                        song_id,
+                        preview_begin,
+                        preview_seconds,
+                        self.preview.song,
+                        self.preview.window,
+                        self.s.player.position(),
+                    );
+                    let ffmpeg = ffmpeg.clone();
+                    let opened = if path.is_file() {
+                        Some(wacca_video::VideoPlayer::open_at(
+                            &path,
+                            &ffmpeg,
+                            Some(play_size),
+                            start_secs,
+                        ))
+                    } else {
+                        None
+                    };
+                    let (player, effective_start, failed) = match opened {
+                        Some(Ok(p)) => {
+                            let failed = p.is_failed();
+                            let effective = if !failed && p.is_seeking() {
+                                start_secs
+                            } else {
+                                0.0
+                            };
+                            (Some(p), effective, failed)
+                        }
+                        Some(Err(e)) => {
+                            log::warn!(
+                                "monitor movie {}: {e}; using background scene",
+                                path.display()
+                            );
+                            (None, 0.0, true)
+                        }
+                        None => (None, 0.0, true),
+                    };
+                    self.monitor_video = Some(MonitorVideo {
+                        song_id,
+                        difficulty,
+                        path,
+                        play_size,
+                        player,
+                        started: Instant::now(),
+                        start_secs: effective_start,
+                        shown_index: None,
+                        uploaded: false,
+                        failed,
+                    });
+                }
+                if let Some(mv) = &mut self.monitor_video
+                    && !mv.failed
+                    && let Some(player) = &mut mv.player
+                {
+                    if player.is_ended() {
+                        if !mv.uploaded && mv.start_secs > 0.0 {
+                            mv.start_secs = 0.0;
+                        }
+                        mv.started = Instant::now();
+                    }
+                    let seeking_before = player.is_seeking();
+                    let t = if seeking_before {
+                        mv.started = Instant::now();
+                        mv.start_secs
+                    } else {
+                        mv.start_secs + mv.started.elapsed().as_secs_f64()
+                    };
+                    if let Some(frame) = player.frame_at(t) {
+                        let is_new = !mv.uploaded || mv.shown_index != Some(frame.index);
+                        if is_new
+                            && let Some(planes) = frame.planes()
+                            && let Some(gfx) = &mut self.gfx
+                        {
+                            gfx.renderer
+                                .set_video_frame([frame.width, frame.height], planes);
+                            mv.shown_index = Some(frame.index);
+                            mv.uploaded = true;
+                        }
+                    }
+                    if seeking_before && !player.is_seeking() {
+                        mv.started = Instant::now();
+                    }
+                    if player.is_failed() {
+                        mv.failed = true;
+                    }
+                }
+            }
+            None => {
+                self.monitor_video = None;
+            }
+        }
+        if self.monitor_has_video() {
+            self.monitor = None;
+            return;
+        }
         let lib = self
             .gfx
             .as_ref()
             .and_then(|g| g.renderer.background_library());
-        let (Some(bpm), Some(lib)) = (song, lib) else {
+        let Some(lib) = lib else {
             self.monitor = None;
             return;
         };
@@ -729,18 +1082,28 @@ impl App {
         let since = self.entered.elapsed().as_secs_f32();
         match screen {
             Screen::Title => title::view(canvas, since),
+            Screen::NamePrompt => name_prompt::view(canvas, &m.name_prompt, since),
+            Screen::DisplayOptions => {
+                display_options::view(canvas, &m.display, &m.settings, self.s.windowed)
+            }
             Screen::ModeSelect => mode::view(canvas, since, &self.plate()),
             Screen::Category => category::view(
                 canvas,
                 &m.list,
                 m.category,
                 self.wheel,
+                since,
                 &self.s.save,
                 &self.plate(),
             ),
-            Screen::SongSelect => {
-                select_ui::view(canvas, &m.list, self.wheel, &self.s.save, &self.plate())
-            }
+            Screen::SongSelect => select_ui::view(
+                canvas,
+                &m.list,
+                self.wheel,
+                since,
+                &self.s.save,
+                &self.plate(),
+            ),
             Screen::Options => options::view(
                 canvas,
                 &m.options,
@@ -748,7 +1111,12 @@ impl App {
                 &m.list,
                 &self.s.save,
                 &self.plate(),
-                self.monitor.is_some(),
+                (
+                    self.monitor.is_some() || self.monitor_has_video(),
+                    options::blink_time(since, |k| {
+                        self.gfx.as_ref().is_some_and(|g| g.text.has_image(k))
+                    }),
+                ),
             ),
             Screen::Calibrate => {
                 let pos = self.s.player.position();
@@ -785,9 +1153,21 @@ impl App {
     }
 
     fn event(&mut self, event_loop: &ActiveEventLoop, e: Event) {
+        if e == Event::ApplyDisplay && self.screen == Screen::DisplayOptions {
+            self.s.menu.display.apply_to(&mut self.s.menu.settings);
+            self.save_settings();
+            if let Some(gfx) = &mut self.gfx {
+                let vsync = gfx.apply_display(&self.s.menu.settings, self.s.windowed);
+                self.pacer = pacer_for(vsync, gfx.period);
+            }
+            return;
+        }
+        if e == Event::Confirm && self.screen == Screen::NamePrompt {
+            self.commit_initial_player_name();
+        }
         match screen::next(self.screen, e) {
             Next::Stay => {}
-            Next::Quit => event_loop.exit(),
+            Next::Quit => self.exit_app(event_loop),
             Next::Go(Screen::Play) => {
                 let spec = if self.screen == Screen::Results {
                     self.last_spec.clone()
@@ -812,11 +1192,26 @@ impl App {
                 if s == Screen::Setup {
                     self.open_setup(Reason::Requested);
                 }
+                if s == Screen::NamePrompt {
+                    self.s.menu.name_prompt = name_prompt::NamePrompt::default();
+                }
+                if s == Screen::DisplayOptions {
+                    let resolutions = self.gfx.as_ref().map_or_else(Vec::new, |g| {
+                        monitor_resolutions(g.window.current_monitor().as_ref())
+                    });
+                    self.s
+                        .menu
+                        .display
+                        .open_from(&self.s.menu.settings, resolutions);
+                }
                 if wipe::applies(self.screen, s) {
                     self.wipe = Some((self.screen, Instant::now()));
                 }
                 if !screen::keeps_timer(self.screen, s) {
                     self.timer_at = Instant::now();
+                }
+                if s != Screen::Options {
+                    self.clear_monitor();
                 }
                 self.screen = s;
                 self.entered = Instant::now();
@@ -826,20 +1221,35 @@ impl App {
 
     fn spec_from_menu(&self) -> Option<PlaySpec> {
         let (song, c) = self.s.menu.list.chart()?;
+        let chart_path = self
+            .s
+            .custom
+            .chart_path(song.id, c.difficulty)
+            .map_or_else(|| self.s.assets.join(&c.chart_path), Path::to_path_buf);
+        let audio_file = self.s.custom.audio_path(song.id).map(Path::to_path_buf);
         Some(PlaySpec {
             title: song.title.clone(),
             jacket: song.jacket.clone(),
             song_id: Some(song.id),
             difficulty: Some(c.difficulty),
             level: Some(c.level),
-            chart_path: self.s.assets.join(&c.chart_path),
+            chart_path,
+            audio_file,
             norma: c.norma,
             movie: movie_path(&self.s.assets, c.movie.as_deref()),
         })
     }
 
     fn start_play(&mut self, spec: PlaySpec) {
-        self.preview.stop(&self.s.player);
+        let [w, h] = self.gfx.as_ref().map_or([1080.0; 2], Gfx::size);
+        let video_size = (w.min(h).round() as u32).max(2);
+        let preloaded_audio = self.preview.stop_for_play(&self.s.player);
+        let preloaded_video = if self.s.menu.settings.background_video {
+            self.take_monitor_video(spec.movie.as_deref(), video_size)
+        } else {
+            self.clear_monitor();
+            None
+        };
         self.menu_music.forget();
         let m = &self.s.menu;
         let opts = PlayOptions {
@@ -859,7 +1269,6 @@ impl App {
         self.last_spec = Some(spec.clone());
         let (cache, se) = (&mut self.hits, &mut self.s.se);
         let hits = |rate| hit_sounds(cache, se, rate);
-        let [w, h] = self.gfx.as_ref().map_or([1080.0; 2], Gfx::size);
         let video = self
             .s
             .ffmpeg
@@ -867,17 +1276,28 @@ impl App {
             .filter(|_| m.settings.background_video)
             .map(|ffmpeg| VideoSetup {
                 ffmpeg,
-                size: w.min(h).round() as u32,
+                size: video_size,
             });
         let player = Arc::clone(&self.s.player);
         let t = Instant::now();
         self.drift.reset();
-        let Some(bgm) = self.s.bgm.as_ref() else {
+        if spec.audio_file.is_none() && self.s.bgm.is_none() {
             log::error!("cannot start play: no BGM bank");
             self.screen = Screen::SongSelect;
             return;
-        };
-        match PlayState::new(spec, opts, player, bgm, hits, video).and_then(|mut p| {
+        }
+        let bgm = self.s.bgm.as_ref();
+        match PlayState::new(
+            spec,
+            opts,
+            player,
+            bgm,
+            hits,
+            video,
+            preloaded_audio.as_ref(),
+            preloaded_video,
+        )
+        .and_then(|mut p| {
             p.start()?;
             Ok(p)
         }) {
@@ -958,6 +1378,7 @@ impl App {
 
     /// Replace the preview with the timing check's click track.
     fn start_calibration(&mut self) {
+        self.clear_monitor();
         self.preview.stop(&self.s.player);
         self.menu_music.forget();
         let rate = self.s.player.sample_rate();
@@ -990,6 +1411,21 @@ impl App {
         }
     }
 
+    fn commit_player_name(&mut self) {
+        let name = self.s.menu.display.finish_name_edit();
+        self.s.menu.settings.player_name = name;
+        self.s.menu.settings.player_name_configured = true;
+        self.save_settings();
+        self.s.menu.display.applied = true;
+    }
+
+    fn commit_initial_player_name(&mut self) {
+        let name = self.s.menu.name_prompt.finish();
+        self.s.menu.settings.player_name = name;
+        self.s.menu.settings.player_name_configured = true;
+        self.save_settings();
+    }
+
     fn save_settings(&mut self) {
         self.s.save.settings = self.s.menu.settings.clone();
         if let Some(path) = &self.s.save_path
@@ -1011,6 +1447,7 @@ impl App {
 
     /// Shows setup with a fresh flow.
     fn open_setup(&mut self, reason: Reason) {
+        self.clear_monitor();
         self.preview.stop(&self.s.player);
         let owner = self.gfx.as_ref().map_or(0, |g| native_handle(&g.window));
         self.setup = Some(SetupRun::new(
@@ -1027,7 +1464,7 @@ impl App {
     /// Setup ended.
     fn setup_exit(&mut self, event_loop: &ActiveEventLoop, exit: Exit) {
         match exit {
-            Exit::Quit => event_loop.exit(),
+            Exit::Quit => self.exit_app(event_loop),
             Exit::Left => {
                 self.setup = None;
                 self.event(event_loop, Event::SetupDone);
@@ -1035,7 +1472,8 @@ impl App {
             Exit::Finished => match self.reload() {
                 Ok(()) => {
                     self.setup = None;
-                    self.event(event_loop, Event::SetupDone);
+                    let ev = post_setup_event(self.s.menu.settings.has_configured_player_name());
+                    self.event(event_loop, ev);
                 }
                 Err(missing) => {
                     if let Some(r) = &mut self.setup {
@@ -1053,7 +1491,8 @@ impl App {
     fn reload(&mut self) -> Result<(), Vec<String>> {
         let root = &self.s.setup_root;
         let (assets, data) = (root.join("assets"), root.join("data"));
-        let game = crate::load_game(&assets, &data).map_err(|e| vec![e.to_string()])?;
+        let game = crate::load_game(&assets, &data, &self.s.custom_charts)
+            .map_err(|e| vec![e.to_string()])?;
         let missing = crate::missing_parts(&assets, &data, &game);
         if !missing.is_empty() {
             return Err(missing);
@@ -1061,7 +1500,7 @@ impl App {
         if let Some(g) = self.gfx.take() {
             let window = Arc::clone(&g.window);
             drop(g);
-            match Gfx::new(window, game.fonts, &data.join("ui")) {
+            match Gfx::new(window, game.fonts, &data.join("ui"), &self.s.menu.settings) {
                 Ok(g) => self.gfx = Some(g),
                 Err(e) => return Err(vec![e.to_string()]),
             }
@@ -1069,11 +1508,12 @@ impl App {
         log::info!("game files ready: {} songs", game.songs.len());
         self.s.menu.list = SongList::new(game.songs);
         self.s.menu.category = 0;
+        self.s.custom = game.custom;
         self.s.bgm = game.bgm;
         self.s.se = game.se;
         self.hits = None;
         self.preview = PreviewPlayer::default();
-        self.images = Images::new(data.clone());
+        self.images = Images::new(data.clone(), self.s.custom.jackets().clone());
         (self.s.assets, self.s.data) = (assets, data);
         Ok(())
     }
@@ -1107,9 +1547,21 @@ impl App {
             self.setup_action(event_loop, a);
             return;
         }
-        let (screen, before) = (self.screen, self.wheel_pos());
+        let (screen, before, was_editing) = (
+            self.screen,
+            self.wheel_pos(),
+            self.screen == Screen::DisplayOptions && self.s.menu.display.editing_name,
+        );
         if let Some(e) = self.s.menu.act(self.screen, a) {
+            if e == Event::Back && self.screen == Screen::DisplayOptions {
+                self.s.menu.display.cancel_name_edit();
+            }
             self.event(event_loop, e);
+        } else if was_editing
+            && self.screen == Screen::DisplayOptions
+            && !self.s.menu.display.editing_name
+        {
+            self.commit_player_name();
         }
         if self.screen != screen {
             self.wheel = 0.0;
@@ -1124,6 +1576,78 @@ impl App {
             g.window
                 .set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
         }
+    }
+
+    fn handle_name_edit_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        code: KeyCode,
+        text: Option<&str>,
+        repeat: bool,
+    ) -> bool {
+        let on_prompt = self.screen == Screen::NamePrompt;
+        let on_display_edit =
+            self.screen == Screen::DisplayOptions && self.s.menu.display.editing_name;
+        if !on_prompt && !on_display_edit {
+            return false;
+        }
+        if code == KeyCode::F11 || (code == KeyCode::Enter && self.alt) {
+            self.toggle_fullscreen();
+            return true;
+        }
+        if on_prompt {
+            match code {
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    if !repeat {
+                        self.action(event_loop, Action::Confirm);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.s.menu.name_prompt.pop_char();
+                }
+                _ => {
+                    for ch in text.into_iter().flat_map(str::chars) {
+                        self.s.menu.name_prompt.push_char(ch);
+                    }
+                }
+            }
+            return true;
+        }
+        let played = match code {
+            KeyCode::Escape => {
+                self.s.menu.display.cancel_name_edit();
+                Some(menu_audio::Sound::Back)
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => (!repeat).then(|| {
+                self.commit_player_name();
+                menu_audio::Sound::Confirm
+            }),
+            KeyCode::Backspace => {
+                self.s.menu.display.pop_name_char();
+                None
+            }
+            KeyCode::ArrowUp => {
+                self.commit_player_name();
+                self.s.menu.display.move_by(-1);
+                Some(menu_audio::Sound::Move)
+            }
+            KeyCode::ArrowDown => {
+                self.commit_player_name();
+                self.s.menu.display.move_by(1);
+                Some(menu_audio::Sound::Move)
+            }
+            _ => {
+                for ch in text.into_iter().flat_map(str::chars) {
+                    self.s.menu.display.push_name_char(ch);
+                }
+                None
+            }
+        };
+        if let Some(snd) = played {
+            self.menu_sounds
+                .play(snd, &self.s.player, self.s.se.as_ref());
+        }
+        true
     }
 
     fn key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode) {
@@ -1366,6 +1890,10 @@ impl App {
                     let video = p.video_frame();
                     if let Some(gfx) = &mut self.gfx {
                         gfx.renderer.show_video(video.is_some());
+                        gfx.renderer
+                            .set_background_brightness(save::bg_brightness_factor(
+                                self.s.menu.settings.background_brightness,
+                            ));
                         if let Some((f, true)) = video
                             && let Some(planes) = f.planes()
                         {
@@ -1391,9 +1919,13 @@ impl App {
                 let s = &self.s;
                 self.menu_music
                     .update(self.screen, &s.player, s.bgm.as_ref());
-                self.preview.update(s);
+                self.preview.update(s, self.screen == Screen::Options);
             }
-            Screen::Title | Screen::ModeSelect | Screen::Category => {
+            Screen::Title
+            | Screen::NamePrompt
+            | Screen::DisplayOptions
+            | Screen::ModeSelect
+            | Screen::Category => {
                 self.preview.stop(&self.s.player);
                 let s = &self.s;
                 self.menu_music
@@ -1425,6 +1957,12 @@ impl App {
             && let Some(gfx) = &mut self.gfx
         {
             gfx.renderer.show_video(false);
+            if self.screen == Screen::Options {
+                gfx.renderer
+                    .set_background_brightness(save::bg_brightness_factor(
+                        self.s.menu.settings.background_brightness,
+                    ));
+            }
         }
         let mut view = self.view();
         if self.s.menu.settings.perf_info {
@@ -1438,8 +1976,14 @@ impl App {
             view.items.extend(self.perf.view(window).items);
         }
         self.perf.build.push(ms(acquired.elapsed()));
+        let monitor = if self.monitor_has_video() {
+            MonitorDraw::Video
+        } else if let Some(m) = &self.monitor {
+            MonitorDraw::Static(&m.frame)
+        } else {
+            MonitorDraw::None
+        };
         let Some(gfx) = &mut self.gfx else { return };
-        let monitor = self.monitor.as_ref().map(|m| &m.frame);
         let t = gfx.draw(
             target,
             (&scene, &notes, &stage),
@@ -1476,13 +2020,42 @@ impl App {
 
     fn start(&mut self, event_loop: &ActiveEventLoop) -> Result<(), ShellError> {
         let mut attrs = Window::default_attributes().with_title("Lily");
-        // iOS / Android: the window is the whole screen (a size here would shrink it on iOS).
-        if cfg!(not(any(target_os = "ios", target_os = "android"))) {
-            attrs = attrs.with_inner_size(LogicalSize::new(450.0, 800.0));
-            if !self.s.windowed {
-                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        if let Some(icon) = load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon.clone()));
+            #[cfg(windows)]
+            {
+                use winit::platform::windows::WindowAttributesExtWindows;
+                attrs = attrs.with_taskbar_icon(Some(icon));
             }
         }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let startup_window_size = {
+            let saved = &self.s.menu.settings;
+            let mode = effective_display_mode(saved.display_mode, self.s.windowed);
+            let res = clean_resolution(saved.resolution);
+            match res {
+                Some([w, h]) => attrs = attrs.with_inner_size(PhysicalSize::new(w, h)),
+                None => attrs = attrs.with_inner_size(LogicalSize::new(450.0, 800.0)),
+            }
+            match mode {
+                DisplayMode::Borderless => {
+                    attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+                DisplayMode::Fullscreen => {
+                    let monitor = event_loop
+                        .primary_monitor()
+                        .or_else(|| event_loop.available_monitors().next());
+                    let fs = monitor
+                        .as_ref()
+                        .and_then(|m| pick_video_mode(m, res))
+                        .map(Fullscreen::Exclusive)
+                        .or(Some(Fullscreen::Borderless(monitor)));
+                    attrs = attrs.with_fullscreen(fs);
+                }
+                DisplayMode::Windowed => {}
+            }
+            (mode, res)
+        };
         #[cfg(target_os = "ios")]
         {
             use winit::platform::ios::{ScreenEdge, WindowAttributesExtIOS};
@@ -1493,20 +2066,18 @@ impl App {
                 .with_prefers_status_bar_hidden(true);
         }
         let window = event_loop.create_window(attrs).map_err(gfx_err)?;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if startup_window_size.0 == DisplayMode::Windowed && startup_window_size.1.is_some() {
+            center_window(&window, startup_window_size.1);
+        }
         let fonts = self
             .fonts
             .take()
             .ok_or_else(|| gfx_err("window created twice"))?;
         let ui_dir = self.s.data.join("ui");
         let t = Instant::now();
-        let gfx = Gfx::new(Arc::new(window), fonts, &ui_dir)?;
-        let vsync = matches!(
-            gfx.config.present_mode,
-            wgpu::PresentMode::Fifo | wgpu::PresentMode::AutoVsync
-        );
-        if vsync && std::env::var("WACCA_PACE").as_deref() != Ok("0") {
-            self.pacer = Pacer::new(std::time::Duration::from_secs_f64(gfx.period));
-        }
+        let gfx = Gfx::new(Arc::new(window), fonts, &ui_dir, &self.s.menu.settings)?;
+        self.pacer = pacer_for(is_vsync_mode(gfx.config.present_mode), gfx.period);
         self.gfx = Some(gfx);
         log::info!(
             "graphics ready in {:.0} ms ({:.0} ms after start)",
@@ -1528,7 +2099,8 @@ impl App {
             }
             return Ok(());
         }
-        if let Some(s) = self.s.screen.take() {
+        let requested = self.s.screen.take();
+        if let Some(s) = requested {
             if s == Screen::Calibrate {
                 self.start_calibration();
             }
@@ -1545,12 +2117,109 @@ impl App {
                 self.summary = Some(results::demo(&title, &artist, &jacket, self.plate()));
                 self.results_at = Instant::now();
             }
-            self.screen = s;
+        }
+        self.screen = initial_screen(
+            requested,
+            self.s.start.is_some(),
+            self.s.menu.settings.has_configured_player_name(),
+        );
+        if self.screen == Screen::NamePrompt {
+            self.s.menu.name_prompt = name_prompt::NamePrompt::default();
         }
         if let Some(spec) = self.s.start.take() {
             self.start_play(spec);
         }
         Ok(())
+    }
+}
+
+fn initial_screen(
+    requested: Option<Screen>,
+    start_spec: bool,
+    has_configured_name: bool,
+) -> Screen {
+    if let Some(s) = requested {
+        return s;
+    }
+    if !start_spec && !has_configured_name {
+        return Screen::NamePrompt;
+    }
+    Screen::Title
+}
+
+fn post_setup_event(has_configured_name: bool) -> Event {
+    if has_configured_name {
+        Event::SetupDone
+    } else {
+        Event::NamePrompt
+    }
+}
+
+/// Pacers active only under VSync (unless `WACCA_PACE=0`).
+fn pacer_for(vsync: bool, period: f64) -> Pacer {
+    if vsync && std::env::var("WACCA_PACE").as_deref() != Ok("0") {
+        Pacer::new(std::time::Duration::from_secs_f64(period))
+    } else {
+        Pacer::new(std::time::Duration::ZERO)
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn center_window(window: &Window, resolution: Option<[u32; 2]>) {
+    let Some(monitor) = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+    else {
+        return;
+    };
+    let win_size = match resolution {
+        Some([w, h]) => PhysicalSize::new(w, h),
+        None => window.outer_size(),
+    };
+    let mp = monitor.position();
+    let ms = monitor.size();
+    let x = mp.x + ((ms.width as i32 - win_size.width as i32) / 2).max(0);
+    let y = mp.y + ((ms.height as i32 - win_size.height as i32) / 2).max(0);
+    window.set_outer_position(PhysicalPosition::new(x, y));
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn apply_window_settings(window: &Window, settings: &Settings, cli_windowed: bool) {
+    let mode = effective_display_mode(settings.display_mode, cli_windowed);
+    let res = clean_resolution(settings.resolution);
+    let monitor = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+        .or_else(|| window.available_monitors().next());
+    match mode {
+        DisplayMode::Borderless => {
+            window.set_fullscreen(Some(Fullscreen::Borderless(monitor)));
+        }
+        DisplayMode::Fullscreen => {
+            let fs = monitor
+                .as_ref()
+                .and_then(|m| pick_video_mode(m, res))
+                .map(Fullscreen::Exclusive)
+                .or(Some(Fullscreen::Borderless(monitor)));
+            window.set_fullscreen(fs);
+        }
+        DisplayMode::Windowed => {
+            window.set_fullscreen(None);
+            let target = match res {
+                Some([w, h]) => {
+                    let p = PhysicalSize::new(w, h);
+                    let _ = window.request_inner_size(p);
+                    Some([w, h])
+                }
+                None => {
+                    let l = LogicalSize::new(450.0, 800.0);
+                    let _ = window.request_inner_size(l);
+                    let p = l.to_physical::<u32>(window.scale_factor());
+                    Some([p.width, p.height])
+                }
+            };
+            center_window(window, target);
+        }
     }
 }
 
@@ -1571,6 +2240,7 @@ impl ApplicationHandler for App {
         if let Some(p) = self.play.as_mut().filter(|p| !p.paused) {
             p.toggle_pause();
         }
+        self.clear_monitor();
         self.preview.stop(&self.s.player);
         if self.play.is_none() {
             // Menu music restarts when the app is back.
@@ -1603,7 +2273,7 @@ impl ApplicationHandler for App {
                     let r = p.give_up();
                     self.end_play(event_loop, r, false);
                 }
-                event_loop.exit();
+                self.exit_app(event_loop);
             }
             WindowEvent::Resized(size) => {
                 if let Some(gfx) = &mut self.gfx {
@@ -1634,6 +2304,7 @@ impl ApplicationHandler for App {
                         physical_key: PhysicalKey::Code(code),
                         state: ElementState::Pressed,
                         repeat,
+                        text,
                         ..
                     },
                 ..
@@ -1641,7 +2312,9 @@ impl ApplicationHandler for App {
                 // Menus scroll on key repeat; play and the timing check ignore it.
                 if !repeat || !matches!(self.screen, Screen::Play | Screen::Calibrate) =>
             {
-                self.key(event_loop, code);
+                if !self.handle_name_edit_key(event_loop, code, text.as_deref(), repeat) {
+                    self.key(event_loop, code);
+                }
             }
             WindowEvent::Touch(t) => self.touch(event_loop, t),
             WindowEvent::CursorMoved {
@@ -1693,5 +2366,74 @@ impl ApplicationHandler for App {
                 gfx.window.request_redraw();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_preview_start_syncs_to_active_preview_or_falls_back_to_begin() {
+        let win = preview::Window::new(16.0, 20.0);
+        // Active preview audio comfortably inside the preview window -> starts video there.
+        assert_eq!(
+            preview_start_secs(42, 16.0, 20.0, Some(42), Some(win), 18.5),
+            18.5
+        );
+        // Audio near the end of the loop (< 1s left) -> starts cleanly at preview_begin.
+        assert_eq!(
+            preview_start_secs(42, 16.0, 20.0, Some(42), Some(win), 35.5),
+            16.0
+        );
+        // Audio for another song or uninitialized -> uses sanitized preview_begin.
+        assert_eq!(
+            preview_start_secs(42, 16.0, 20.0, Some(99), Some(win), 18.5),
+            16.0
+        );
+        assert_eq!(preview_start_secs(42, f64::NAN, 20.0, None, None, 0.0), 0.0);
+    }
+
+    #[test]
+    fn initial_screen_prompts_name_before_title_only_when_unconfigured() {
+        assert_eq!(initial_screen(None, false, false), Screen::NamePrompt);
+        assert_eq!(initial_screen(None, false, true), Screen::Title);
+        assert_eq!(
+            initial_screen(Some(Screen::Title), false, false),
+            Screen::Title
+        );
+        assert_eq!(initial_screen(None, true, false), Screen::Title);
+        assert_eq!(post_setup_event(false), Event::NamePrompt);
+        assert_eq!(post_setup_event(true), Event::SetupDone);
+        assert_eq!(
+            screen::next(Screen::Setup, post_setup_event(false)),
+            Next::Go(Screen::NamePrompt)
+        );
+        assert_eq!(
+            screen::next(Screen::Setup, post_setup_event(true)),
+            Next::Go(Screen::Title)
+        );
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_as_non_empty_transparent_512x512_rgba() {
+        let (rgba, w, h) = decode_app_icon_rgba().expect("embedded icon PNG must decode");
+        assert_eq!((w, h), (512, 512));
+        assert_eq!(rgba.len(), 512 * 512 * 4);
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0))
+        );
+        // Circular mask keeps corners 100% transparent while the center portrait stays opaque.
+        for (x, y) in [(0, 0), (511, 0), (0, 511), (511, 511)] {
+            let alpha = rgba[((y * 512 + x) * 4 + 3) as usize];
+            assert_eq!(alpha, 0, "corner ({x}, {y}) should be transparent");
+        }
+        let center_alpha = rgba[((256 * 512 + 256) * 4 + 3) as usize];
+        assert_eq!(center_alpha, 255);
+        assert!(winit::window::Icon::from_rgba(rgba, w, h).is_ok());
+        assert!(load_window_icon().is_some());
     }
 }

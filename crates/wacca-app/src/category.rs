@@ -26,7 +26,7 @@ pub struct Genre {
 
 // UNVERIFIED: names and the genre → art mapping are read off the real category screen
 // (ANIME / POP, VOCALOID, TOUHOU, 2.5D MUSICAL, VARIETY seen; ORIGINAL / HARDCORE TANO*C inferred).
-pub const GENRES: [Genre; 7] = [
+pub const GENRES: [Genre; 8] = [
     genre(0, "ANIME / POP", "uT_GR_b_4", 0x6d9cda, 0x0069d4),
     genre(1, "VOCALOID", "uT_GR_b_5", 0x0197ab, 0xa5d8d1),
     genre(2, "TOUHOU", "uT_GR_b_6", 0xcf1948, 0xff002c),
@@ -34,6 +34,7 @@ pub const GENRES: [Genre; 7] = [
     genre(4, "VARIETY", "uT_GR_b_7", 0x85d454, 0x63c3a4),
     genre(5, "ORIGINAL", "uT_GR_b_8", 0x4f4f4f, 0x2a2a2a),
     genre(6, "HARDCORE TANO*C", "uT_GR_b_1", 0x313131, 0x111111),
+    genre(7, "CUSTOM", "uT_GR_d_1", 0x8e44ad, 0x6c3483),
 ];
 
 const fn genre(id: i8, name: &'static str, art: &'static str, color: u32, tab: u32) -> Genre {
@@ -99,15 +100,18 @@ fn small_panel(p: &mut Painter, g: &Genre, at: [f32; 2], s: f32) {
     p.text(g.name, o(77.0), 15.0 * s, WHITE, Align::Center);
 }
 
-/// `Select_menu_OBJ13` at (0, -25): the selected genre, large and lit.
-fn centre_panel(p: &mut Painter, g: &Genre, alpha: f32) {
+/// `Select_menu_OBJ13` at (0, -25): the selected genre, large and lit with an animated halo.
+fn centre_panel(p: &mut Painter, g: &Genre, alpha: f32, t: f32) {
     let a = |c: Rgba| [c[0], c[1], c[2], c[3] * alpha];
-    p.tex(
-        "uT_STmenu_obj050",
-        [0.0, -25.0],
-        [564.0, 444.0],
-        a(hex(0xffe7ff, 1.0)),
-    );
+    let frame_tint = chrome::frame_halo(p, t, alpha, hex(0xffe7ff, 1.0), |p, pad, tint| {
+        p.tex(
+            "uT_STmenu_obj050",
+            [0.0, -25.0],
+            [564.0 + 2.0 * pad, 444.0 + 2.0 * pad],
+            tint,
+        );
+    });
+    p.tex("uT_STmenu_obj050", [0.0, -25.0], [564.0, 444.0], frame_tint);
     p.tex("uT_STmenu_obj051", [0.0, -51.0], [418.0, 318.0], a(INK));
     p.tex("uT_STmenu_obj052", [0.0, -53.0], [400.0, 300.0], a(g.color));
     p.tex(
@@ -182,12 +186,14 @@ fn stats(p: &mut Painter, list: &SongList, genre: i8, d: Difficulty, save: &Save
 }
 
 /// The category screen. `cursor` indexes [`SongList::genres`]; `shift` is the wheel's visual
-/// offset in panels (eases to 0 after a move).
+/// offset in panels (eases to 0 after a move); `t` is the elapsed screen time (s) for the
+/// central frame halo/flash animation.
 pub fn view(
     c: Canvas,
     list: &SongList,
     cursor: usize,
     shift: f32,
+    t: f32,
     save: &SaveData,
     who: &chrome::Player,
 ) -> View {
@@ -211,7 +217,12 @@ pub fn view(
             }
         }
         let current = at(0);
-        centre_panel(&mut p, &current, (1.0 - 2.0 * shift.abs()).clamp(0.0, 1.0));
+        centre_panel(
+            &mut p,
+            &current,
+            (1.0 - 2.0 * shift.abs()).clamp(0.0, 1.0),
+            t,
+        );
         p.button([0.0, -25.0], [418.0, 400.0], Action::Confirm);
         let d = list.wanted();
         difficulty_band(&mut p, d, 210.0);
@@ -221,7 +232,7 @@ pub fn view(
     chrome::rim(
         &mut p,
         RimButtons {
-            back: false,
+            back: true,
             sort: Some(list.sort().label()),
         },
     );
@@ -247,6 +258,7 @@ mod tests {
     fn genre_table() {
         assert_eq!(info(2).name, "TOUHOU");
         assert_eq!(info(-1).name, "OTHER");
+        assert_eq!(info(crate::custom_charts::CUSTOM_GENRE).art, "uT_GR_d_1");
         assert!(GENRES.iter().enumerate().all(|(i, g)| g.id as usize == i));
     }
 
@@ -260,14 +272,167 @@ mod tests {
             &l,
             1,
             0.0,
+            0.0,
             &SaveData::default(),
             &chrome::Player::default(),
         );
         let texts = v.texts();
         assert!(texts.contains(&"TOUHOU") && texts.contains(&"ANIME / POP"));
         assert!(texts.contains(&"EXPERT") && texts.contains(&"0/1"));
+        assert!(texts.contains(&"BACK"));
         assert_eq!(v.hit(c.pt([0.0, -25.0])), Some(Action::Confirm));
         assert_eq!(v.hit(c.pt([320.0, 0.0])), Some(Action::Scroll(1)));
         assert_eq!(v.hit(c.pt([-430.0, -160.0])), Some(Action::Scroll(-2)));
+        assert_eq!(
+            v.hit(c.pt(chrome::rim_point(51.0, chrome::WEDGE_CONTENT_RADIUS, -24.0))),
+            Some(Action::Back)
+        );
+        assert_eq!(
+            v.hit(c.pt(chrome::rim_point(51.0, chrome::WEDGE_CONTENT_RADIUS, 18.0))),
+            Some(Action::Back)
+        );
+        let back_rect = v
+            .buttons
+            .iter()
+            .find(|(_, a)| *a == Action::Back)
+            .unwrap()
+            .0;
+        let overlap = |a: &wacca_render::layout::Rect, b: &wacca_render::layout::Rect| {
+            a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+        };
+        for (rect, action) in &v.buttons {
+            if *action != Action::Back {
+                assert!(
+                    !overlap(&back_rect, rect),
+                    "BACK button overlaps {action:?}: {back_rect:?} vs {rect:?}"
+                );
+            }
+        }
+        let decide_halos = v
+            .items
+            .iter()
+            .filter(|i| matches!(i, crate::ui::Item::Image { key, tint, .. } if key.ends_with("uT_CMbtn005") && *tint == chrome::DECIDE_BTN))
+            .count();
+        assert_eq!(decide_halos, 3);
+    }
+
+    #[test]
+    fn custom_category_shows_full_song_count_across_partial_difficulties() {
+        use crate::select::tests::{chart, song};
+        use wacca_game::catalog::Song;
+
+        let custom_genre = crate::custom_charts::CUSTOM_GENRE;
+        let custom = |id: u32, reading: &str, charts| Song {
+            genre: custom_genre,
+            custom: true,
+            ..song(id, reading, 0, charts)
+        };
+        let mut l = SongList::new(vec![
+            custom(100_000, "alpha", vec![chart(Difficulty::Expert, 12.0)]),
+            custom(100_001, "beta", vec![chart(Difficulty::Inferno, 14.0)]),
+            custom(
+                100_002,
+                "gamma",
+                vec![
+                    chart(Difficulty::Hard, 8.0),
+                    chart(Difficulty::Expert, 11.5),
+                ],
+            ),
+            custom(
+                100_003,
+                "delta",
+                vec![
+                    chart(Difficulty::Hard, 9.5),
+                    chart(Difficulty::Expert, 13.0),
+                ],
+            ),
+        ]);
+        let c = Canvas::fit(1080.0, 1080.0);
+        for (diff, expected) in [
+            (Difficulty::Normal, "0/0"),
+            (Difficulty::Hard, "0/2"),
+            (Difficulty::Expert, "0/3"),
+            (Difficulty::Inferno, "0/1"),
+        ] {
+            l.set_difficulty(diff);
+            let v = view(
+                c,
+                &l,
+                0,
+                0.0,
+                0.0,
+                &SaveData::default(),
+                &chrome::Player::default(),
+            );
+            let texts = v.texts();
+            assert!(texts.contains(&"CUSTOM"));
+            assert!(
+                texts.contains(&expected),
+                "expected {expected} for {diff:?} in {texts:?}"
+            );
+        }
+
+        // Entering CUSTOM at a difficulty with 0 strict charts still exposes and navigates all songs.
+        l.set_difficulty(Difficulty::Normal);
+        l.set_genre(Some(custom_genre));
+        assert_eq!(l.len(), 4);
+        let first = l.current().unwrap().id;
+        l.move_by(1);
+        assert_ne!(l.current().unwrap().id, first);
+    }
+
+    #[test]
+    fn centre_panel_halo_animates_over_neighbours() {
+        let mut l = list();
+        l.set_difficulty(Difficulty::Expert);
+        let c = Canvas::fit(1080.0, 1080.0);
+        let v_trough = view(
+            c,
+            &l,
+            0,
+            0.0,
+            0.0,
+            &SaveData::default(),
+            &chrome::Player::default(),
+        );
+        let v_peak = view(
+            c,
+            &l,
+            0,
+            0.0,
+            0.5 / 1.8,
+            &SaveData::default(),
+            &chrome::Player::default(),
+        );
+
+        let frames = |v: &View| -> Vec<(usize, wacca_render::layout::Rect, Rgba)> {
+            v.items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| match item {
+                    crate::ui::Item::Image {
+                        key, rect, tint, ..
+                    } if key.ends_with("uT_STmenu_obj050") => Some((idx, *rect, *tint)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let f0 = frames(&v_trough);
+        let fp = frames(&v_peak);
+        assert_eq!(f0.len(), 4); // 3 halo layers + main central frame
+        assert!(fp[0].1.w > f0[0].1.w && fp[0].2[3] > f0[0].2[3]);
+        assert!(fp[3].2[1] > f0[3].2[1]); // main frame flashes brighter toward white at crest
+
+        let last_neighbour = v_peak
+            .items
+            .iter()
+            .rposition(|item| {
+                matches!(item, crate::ui::Item::Image { key, .. } if key.ends_with("uT_STmenu_obj053"))
+            })
+            .unwrap();
+        assert!(
+            f0[0].0 > last_neighbour && fp[0].0 > last_neighbour,
+            "central halo and frame must draw after neighbour genre cards"
+        );
     }
 }

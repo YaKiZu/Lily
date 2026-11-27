@@ -90,6 +90,7 @@ fn song_from_row(
         preview_seconds: widen(row.float("PreviewSeconds")?),
         charts,
         folder,
+        custom: false,
     }))
 }
 

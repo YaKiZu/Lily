@@ -308,7 +308,7 @@ fn welcome_by_url(p: &mut Painter, reason: &Reason, import: bool) {
 }
 
 /// Dark disc on black with a slowly turning pink rim.
-fn backdrop(p: &mut Painter, t: f32) {
+pub(crate) fn backdrop(p: &mut Painter, t: f32) {
     p.fill(
         [0.0, 0.0],
         [4.0 * CIRCLE_R, 4.0 * CIRCLE_R],

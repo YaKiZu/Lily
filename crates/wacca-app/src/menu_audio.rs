@@ -47,7 +47,7 @@ impl Sound {
 /// instead (`None`), as do play, results, the timing check and setup.
 pub fn music_for(screen: Screen) -> Option<&'static str> {
     match screen {
-        Screen::Title => Some(TITLE_BGM),
+        Screen::Title | Screen::NamePrompt | Screen::DisplayOptions => Some(TITLE_BGM),
         Screen::ModeSelect | Screen::Category => Some(MENU_BGM),
         Screen::SongSelect
         | Screen::Options
@@ -71,7 +71,12 @@ pub fn sound_for(a: Action) -> Option<Sound> {
         | Action::ToggleFilter
         | Action::Difficulty
         | Action::Genre(_) => Some(Sound::Move),
-        Action::Confirm | Action::Retry | Action::Setup | Action::Import => Some(Sound::Confirm),
+        Action::Confirm
+        | Action::Retry
+        | Action::Setup
+        | Action::DisplayOptions
+        | Action::ApplyDisplay
+        | Action::Import => Some(Sound::Confirm),
         Action::Back => Some(Sound::Back),
     }
 }
@@ -129,6 +134,7 @@ fn screen_owns_player(screen: Screen) -> bool {
     matches!(
         screen,
         Screen::Title
+            | Screen::NamePrompt
             | Screen::ModeSelect
             | Screen::Category
             | Screen::SongSelect
@@ -200,6 +206,7 @@ mod tests {
     #[test]
     fn music_on_the_menus_preview_on_song_select() {
         assert_eq!(music_for(Screen::Title), Some(TITLE_BGM));
+        assert_eq!(music_for(Screen::NamePrompt), Some(TITLE_BGM));
         assert_eq!(music_for(Screen::Category), Some(MENU_BGM));
         assert_eq!(music_for(Screen::SongSelect), None);
         assert_eq!(music_for(Screen::Play), None);

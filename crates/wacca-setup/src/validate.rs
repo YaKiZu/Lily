@@ -178,6 +178,7 @@ mod tests {
             jacket: String::new(),
             preview_begin: 0.0,
             preview_seconds: 0.0,
+            custom: false,
             charts: charts
                 .iter()
                 .map(|(p, m)| ChartEntry {

@@ -4,8 +4,11 @@
 #[derive(Debug)]
 pub(crate) struct VideoLayer {
     pipeline: wgpu::RenderPipeline,
+    display_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    uniform: wgpu::Buffer,
+    brightness: f32,
     planes: Option<Planes>,
     pub(crate) visible: bool,
 }
@@ -48,6 +51,16 @@ impl VideoLayer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(16),
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -55,47 +68,48 @@ impl VideoLayer {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let options = wgpu::PipelineCompilationOptions::default();
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("video"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: options.clone(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: Some(crate::stage_gpu::depth_state(true)),
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                ..Default::default()
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: options,
-                targets: &[Some(crate::stage_gpu::HDR_FORMAT.into())],
-            }),
-            multiview: None,
-            cache: None,
-        });
+        let pipeline = video_pipeline(
+            device,
+            &pipeline_layout,
+            &module,
+            "video",
+            "fs_main",
+            crate::stage_gpu::HDR_FORMAT,
+            Some(crate::stage_gpu::depth_state(true)),
+            samples,
+        );
+        let display_pipeline = video_pipeline(
+            device,
+            &pipeline_layout,
+            &module,
+            "video display",
+            "fs_display",
+            crate::bg_gpu::CAPTURE_FORMAT,
+            None,
+            1,
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let uniform = crate::stage_gpu::brightness_uniform(device, "video params");
         Self {
             pipeline,
+            display_pipeline,
             layout,
             sampler,
+            uniform,
+            brightness: 1.0,
             planes: None,
             visible: false,
         }
+    }
+
+    /// Scales video brightness (`0.0..=1.0`, display RGB multiplier before gamma).
+    pub(crate) fn set_brightness(&mut self, queue: &wgpu::Queue, brightness: f32) {
+        crate::stage_gpu::write_brightness(queue, &self.uniform, &mut self.brightness, brightness);
     }
 
     /// Upload one frame (`planes` = Y, U, V, tightly packed); textures are recreated when the size changes.
@@ -160,7 +174,10 @@ impl VideoLayer {
         let entries: Vec<_> = views
             .iter()
             .map(wgpu::BindingResource::TextureView)
-            .chain([wgpu::BindingResource::Sampler(&self.sampler)])
+            .chain([
+                wgpu::BindingResource::Sampler(&self.sampler),
+                self.uniform.as_entire_binding(),
+            ])
             .enumerate()
             .map(|(i, resource)| wgpu::BindGroupEntry {
                 binding: i as u32,
@@ -192,11 +209,88 @@ impl VideoLayer {
             pass.draw(0..4, 0..1);
         }
     }
+
+    /// Renders the last uploaded movie frame (with current brightness) into `target` (`RGBA8`).
+    pub(crate) fn render_display(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+    ) -> bool {
+        let Some(p) = self.planes.as_ref() else {
+            return false;
+        };
+        crate::bg_gpu::render_display_target(
+            encoder,
+            target,
+            &self.display_pipeline,
+            &p.bind,
+            "video display",
+        );
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn video_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    label: &str,
+    frag_entry: &str,
+    format: wgpu::TextureFormat,
+    depth_stencil: Option<wgpu::DepthStencilState>,
+    samples: u32,
+) -> wgpu::RenderPipeline {
+    let options = wgpu::PipelineCompilationOptions::default();
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_main"),
+            compilation_options: options.clone(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil,
+        multisample: wgpu::MultisampleState {
+            count: samples,
+            ..Default::default()
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(frag_entry),
+            compilation_options: options,
+            targets: &[Some(format.into())],
+        }),
+        multiview: None,
+        cache: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_shader_validates() {
+        let module = wgpu::naga::front::wgsl::parse_str(include_str!("video.wgsl")).unwrap();
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+        let names: Vec<_> = module
+            .entry_points
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert!(names.contains(&"fs_main") && names.contains(&"fs_display"));
+    }
 
     #[test]
     fn chroma_planes_are_half_size() {

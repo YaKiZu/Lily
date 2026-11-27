@@ -4,6 +4,8 @@
 use wacca_game::save::Settings;
 
 use crate::calibrate::Calibration;
+use crate::display_options::{DisplayMenu, DisplayRow};
+use crate::name_prompt::NamePrompt;
 use crate::options::{self, OptionsMenu, Row};
 use crate::screen::{Event, Screen};
 use crate::select::SongList;
@@ -16,6 +18,8 @@ pub struct Menu {
     /// Index into [`SongList::genres`] on the category screen.
     pub category: usize,
     pub options: OptionsMenu,
+    pub display: DisplayMenu,
+    pub name_prompt: NamePrompt,
     pub settings: Settings,
     pub autoplay: bool,
     /// Taps of the timing check (restarted each time it opens).
@@ -57,12 +61,17 @@ impl Menu {
         }
         let list = &mut self.list;
         match (screen, action) {
+            (Screen::NamePrompt, Back) => return None,
             (_, Back) => return Some(Event::Back),
-            (Screen::Title | Screen::ModeSelect | Screen::Results, Confirm) => {
+            (
+                Screen::Title | Screen::NamePrompt | Screen::ModeSelect | Screen::Results,
+                Confirm,
+            ) => {
                 return Some(Event::Confirm);
             }
             (Screen::Results, Retry) => return Some(Event::Retry),
             (Screen::Title, Setup) => return Some(Event::Setup),
+            (Screen::Title, DisplayOptions) => return Some(Event::DisplayOptions),
             (Screen::Category, Confirm) => {
                 let empty = list.genres().is_empty();
                 self.move_category(0, true);
@@ -107,6 +116,20 @@ impl Menu {
             (Screen::Options, Pick(n)) => {
                 options::pick(&mut self.options, n, &mut self.settings, &mut self.autoplay)
             }
+            (Screen::DisplayOptions, Up) => self.display.move_by(-1),
+            (Screen::DisplayOptions, Down) => self.display.move_by(1),
+            (Screen::DisplayOptions, Left) => self.display.adjust(-1),
+            (Screen::DisplayOptions, Right) => self.display.adjust(1),
+            (Screen::DisplayOptions, Pick(n)) => self.display.pick(n),
+            (Screen::DisplayOptions, Confirm)
+                if !self.display.editing_name
+                    && self.display.current_row() == Some(DisplayRow::PlayerName) =>
+            {
+                self.display.start_name_edit();
+            }
+            (Screen::DisplayOptions, ApplyDisplay | Confirm) => {
+                return Some(Event::ApplyDisplay);
+            }
             _ => {}
         }
         None
@@ -132,6 +155,7 @@ mod tests {
             jacket: String::new(),
             preview_begin: 0.0,
             preview_seconds: 0.0,
+            custom: false,
             charts: ds
                 .iter()
                 .map(|&difficulty| ChartEntry {
@@ -158,6 +182,8 @@ mod tests {
             ]),
             category: 0,
             options: OptionsMenu::default(),
+            display: DisplayMenu::default(),
+            name_prompt: NamePrompt::default(),
             settings: Settings::default(),
             autoplay: false,
             calibration: Calibration::default(),
@@ -229,6 +255,7 @@ mod tests {
         for screen in [Screen::Title, Screen::ModeSelect] {
             assert_eq!(m.act(screen, Action::Confirm), Some(Event::Confirm));
             assert_eq!(m.act(screen, Action::Right), None);
+            assert_eq!(m.act(screen, Action::Back), Some(Event::Back));
         }
         assert_eq!(
             m.act(Screen::Results, Action::Confirm),
@@ -272,5 +299,45 @@ mod tests {
         let mut m = menu();
         m.list = SongList::new(vec![]);
         assert_eq!(m.act(Screen::SongSelect, Action::Confirm), None);
+    }
+
+    #[test]
+    fn display_options_confirm_starts_player_name_edit_or_applies() {
+        let mut m = menu();
+        m.display.open_from(&m.settings, vec![]);
+        assert_eq!(
+            m.act(Screen::DisplayOptions, Action::Confirm),
+            Some(Event::ApplyDisplay)
+        );
+
+        let name_idx = crate::display_options::ROWS
+            .iter()
+            .position(|&r| r == DisplayRow::PlayerName)
+            .unwrap();
+        m.display.row = name_idx;
+        assert_eq!(m.act(Screen::DisplayOptions, Action::Confirm), None);
+        assert!(m.display.editing_name);
+        assert_eq!(
+            m.act(Screen::DisplayOptions, Action::Confirm),
+            Some(Event::ApplyDisplay)
+        );
+
+        assert_eq!(
+            m.act(Screen::DisplayOptions, Action::Pick(2 * name_idx)),
+            None
+        );
+        assert!(!m.display.editing_name);
+    }
+
+    #[test]
+    fn name_prompt_confirm_triggers_transition_and_ignores_back() {
+        let mut m = menu();
+        assert_eq!(
+            m.act(Screen::NamePrompt, Action::Confirm),
+            Some(Event::Confirm)
+        );
+        assert_eq!(m.act(Screen::NamePrompt, Action::Back), None);
+        assert_eq!(m.act(Screen::NamePrompt, Action::Left), None);
+        assert_eq!(m.act(Screen::NamePrompt, Action::Right), None);
     }
 }

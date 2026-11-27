@@ -218,6 +218,13 @@ impl Player {
         self.shared.playing.store(true, Ordering::Release);
     }
 
+    /// Resets playback state (`pause` + gain `1.0`) before seeking and reusing the currently
+    /// loaded BGM source without re-opening the stream.
+    pub fn prepare_reuse(&self) {
+        self.pause();
+        self.set_volume(1.0);
+    }
+
     /// Pause output; the position is kept.
     pub fn pause(&self) {
         self.shared.playing.store(false, Ordering::Release);
@@ -944,5 +951,44 @@ mod tests {
         let best = pick_config(&ranges[..2], 48000, 2).unwrap();
         assert_eq!(best.channels(), 6);
         assert!(pick_config(&ranges[..1], 48000, 2).is_none());
+    }
+
+    #[test]
+    fn decode_loop_rewinds_reused_source_after_eof() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(16);
+        cmd_tx
+            .send(Command::Load {
+                generation: 1,
+                decoder: ramp(1, 4, 0.0),
+            })
+            .unwrap();
+        let t = std::thread::spawn(move || decode_loop(cmd_rx, tx));
+
+        // Exhaust source once (generation 1).
+        let mut first = Vec::new();
+        while first.len() < 4 {
+            first.extend(rx.recv().unwrap().samples);
+        }
+        assert_eq!(first, [0.0, 1.0, 2.0, 3.0]);
+
+        // Re-seek back to frame 0 cleanly (as prepare_reuse + start() do on GO).
+        cmd_tx
+            .send(Command::Seek {
+                generation: 2,
+                frame: 0,
+            })
+            .unwrap();
+        let mut replayed = Vec::new();
+        while replayed.len() < 4 {
+            let c = rx.recv().unwrap();
+            if c.generation == 2 {
+                replayed.extend(c.samples);
+            }
+        }
+        assert_eq!(replayed, [0.0, 1.0, 2.0, 3.0]);
+
+        drop(cmd_tx);
+        t.join().unwrap();
     }
 }
