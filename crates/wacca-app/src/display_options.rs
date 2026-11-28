@@ -1,11 +1,16 @@
-//! Title-screen display & graphics options (display mode, monitor resolution, VSync).
+//! Title-screen display & graphics options (display mode, resolution, render scale, MSAA,
+//! VSync, player name).
 //!
-//! Changes stay in a draft [`DisplayMenu`] until `APPLY` is pressed so browsing resolutions does
-//! not flicker the window or reconfigure the swap chain on every tap.
+//! Changes stay in a draft [`DisplayMenu`] until `APPLY` is pressed so browsing resolutions or
+//! scaling does not flicker the window or reconfigure the swap chain on every tap.
 
 use std::collections::BTreeSet;
 
-use wacca_game::save::{DisplayMode, Settings, sanitize_player_name};
+use wacca_game::save::{
+    DisplayMode, EffectsQuality, MSAA_SAMPLES, MSAA_SAMPLES_DEFAULT, RENDER_SCALE_DEFAULT,
+    RENDER_SCALE_MAX, RENDER_SCALE_MIN, RENDER_SCALE_STEP, Settings, clamp_msaa_samples,
+    clamp_render_scale, sanitize_player_name,
+};
 use wacca_render::text::Align;
 use winit::monitor::{MonitorHandle, VideoModeHandle};
 
@@ -13,9 +18,9 @@ use crate::canvas::{Canvas, MID, Painter, hex};
 use crate::chrome::{self, INK, Icon, PINK, WHITE};
 use crate::ui::{Action, View};
 
-const ROW_GAP: f32 = 90.0;
-const ROW_SIZE: [f32; 2] = [740.0, 68.0];
-const PICK_SIZE: [f32; 2] = [155.0, 66.0];
+const ROW_GAP: f32 = 56.0;
+const ROW_SIZE: [f32; 2] = [740.0, 48.0];
+const PICK_SIZE: [f32; 2] = [155.0, 46.0];
 const PICK_LEFT_X: f32 = 132.5;
 const PICK_RIGHT_X: f32 = 292.5;
 const VALUE_X: f32 = 212.5;
@@ -29,6 +34,9 @@ const DECIDE_BTN: u32 = 0xe50485;
 pub enum DisplayRow {
     DisplayMode,
     Resolution,
+    RenderScale,
+    Msaa,
+    Effects,
     VSync,
     PlayerName,
 }
@@ -37,12 +45,21 @@ pub enum DisplayRow {
 pub const ROWS: &[DisplayRow] = &[
     DisplayRow::DisplayMode,
     DisplayRow::Resolution,
+    DisplayRow::RenderScale,
+    DisplayRow::Msaa,
+    DisplayRow::Effects,
     DisplayRow::VSync,
     DisplayRow::PlayerName,
 ];
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-pub const ROWS: &[DisplayRow] = &[DisplayRow::VSync, DisplayRow::PlayerName];
+pub const ROWS: &[DisplayRow] = &[
+    DisplayRow::RenderScale,
+    DisplayRow::Msaa,
+    DisplayRow::Effects,
+    DisplayRow::VSync,
+    DisplayRow::PlayerName,
+];
 
 const DISPLAY_MODES: [DisplayMode; 3] = [
     DisplayMode::Borderless,
@@ -55,6 +72,9 @@ const DISPLAY_MODES: [DisplayMode; 3] = [
 pub struct DisplayMenu {
     pub display_mode: DisplayMode,
     pub resolution: Option<[u32; 2]>,
+    pub render_scale: u8,
+    pub msaa_samples: u8,
+    pub effects_quality: EffectsQuality,
     pub vsync: bool,
     pub player_name: String,
     pub editing_name: bool,
@@ -69,6 +89,9 @@ impl Default for DisplayMenu {
         Self {
             display_mode: DisplayMode::Borderless,
             resolution: None,
+            render_scale: RENDER_SCALE_DEFAULT,
+            msaa_samples: MSAA_SAMPLES_DEFAULT,
+            effects_quality: EffectsQuality::High,
             vsync: true,
             player_name: wacca_game::save::DEFAULT_PLAYER_NAME.to_owned(),
             editing_name: false,
@@ -85,6 +108,9 @@ impl DisplayMenu {
     pub fn open_from(&mut self, settings: &Settings, resolutions: Vec<[u32; 2]>) {
         self.display_mode = settings.display_mode;
         self.resolution = clean_resolution(settings.resolution);
+        self.render_scale = clamp_render_scale(settings.render_scale);
+        self.msaa_samples = clamp_msaa_samples(settings.msaa_samples);
+        self.effects_quality = settings.effects_quality;
         self.vsync = settings.vsync;
         self.player_name = sanitize_player_name(&settings.player_name);
         self.editing_name = false;
@@ -183,6 +209,28 @@ impl DisplayMenu {
                     Some(self.resolutions[next - 1])
                 };
             }
+            DisplayRow::RenderScale => {
+                let current = clamp_render_scale(self.render_scale);
+                let next = (i16::from(current) + step as i16 * i16::from(RENDER_SCALE_STEP))
+                    .clamp(i16::from(RENDER_SCALE_MIN), i16::from(RENDER_SCALE_MAX))
+                    as u8;
+                self.render_scale = next;
+            }
+            DisplayRow::Msaa => {
+                let current = clamp_msaa_samples(self.msaa_samples);
+                let cur = MSAA_SAMPLES
+                    .iter()
+                    .position(|&s| s == current)
+                    .unwrap_or(MSAA_SAMPLES.len() - 1) as i32;
+                let next = (cur + step).rem_euclid(MSAA_SAMPLES.len() as i32) as usize;
+                self.msaa_samples = MSAA_SAMPLES[next];
+            }
+            DisplayRow::Effects => {
+                self.effects_quality = match self.effects_quality {
+                    EffectsQuality::High => EffectsQuality::Low,
+                    EffectsQuality::Low => EffectsQuality::High,
+                };
+            }
             DisplayRow::VSync => self.vsync = !self.vsync,
             DisplayRow::PlayerName => {}
         }
@@ -218,6 +266,9 @@ impl DisplayMenu {
         let name_changed = self.player_name != sanitize_player_name(&settings.player_name);
         settings.display_mode = self.display_mode;
         settings.resolution = clean_resolution(self.resolution);
+        settings.render_scale = clamp_render_scale(self.render_scale);
+        settings.msaa_samples = clamp_msaa_samples(self.msaa_samples);
+        settings.effects_quality = self.effects_quality;
         settings.vsync = self.vsync;
         settings.player_name = self.player_name.clone();
         if was_editing || name_changed {
@@ -229,6 +280,9 @@ impl DisplayMenu {
     pub fn is_dirty(&self, settings: &Settings) -> bool {
         self.display_mode != settings.display_mode
             || clean_resolution(self.resolution) != clean_resolution(settings.resolution)
+            || clamp_render_scale(self.render_scale) != clamp_render_scale(settings.render_scale)
+            || clamp_msaa_samples(self.msaa_samples) != clamp_msaa_samples(settings.msaa_samples)
+            || self.effects_quality != settings.effects_quality
             || self.vsync != settings.vsync
             || sanitize_player_name(&self.player_name)
                 != sanitize_player_name(&settings.player_name)
@@ -333,6 +387,9 @@ pub fn row_label(row: DisplayRow) -> &'static str {
     match row {
         DisplayRow::DisplayMode => "DISPLAY MODE",
         DisplayRow::Resolution => "RESOLUTION",
+        DisplayRow::RenderScale => "RENDER SCALE",
+        DisplayRow::Msaa => "MSAA",
+        DisplayRow::Effects => "EFFECTS",
         DisplayRow::VSync => "VSYNC",
         DisplayRow::PlayerName => "PLAYER NAME",
     }
@@ -345,6 +402,18 @@ pub fn row_value(row: DisplayRow, menu: &DisplayMenu) -> String {
             Some([w, h]) => format!("{w}x{h}"),
             None => "AUTO".to_owned(),
         },
+        DisplayRow::RenderScale => format!("{}%", clamp_render_scale(menu.render_scale)),
+        DisplayRow::Msaa => match clamp_msaa_samples(menu.msaa_samples) {
+            1 => "OFF",
+            2 => "2X",
+            _ => "4X",
+        }
+        .to_owned(),
+        DisplayRow::Effects => match menu.effects_quality {
+            EffectsQuality::High => "HIGH",
+            EffectsQuality::Low => "LOW",
+        }
+        .to_owned(),
         DisplayRow::VSync => if menu.vsync { "ON" } else { "OFF" }.to_owned(),
         DisplayRow::PlayerName => {
             if menu.editing_name {
@@ -358,11 +427,30 @@ pub fn row_value(row: DisplayRow, menu: &DisplayMenu) -> String {
 
 fn row_y(i: usize, total: usize) -> f32 {
     let span = total.saturating_sub(1) as f32 * ROW_GAP;
-    i as f32 * ROW_GAP - span / 2.0
+    let center_y = if total > 4 { 14.0 } else { 0.0 };
+    center_y + i as f32 * ROW_GAP - span / 2.0
 }
 
+#[cfg(test)]
 pub fn view(c: Canvas, menu: &DisplayMenu, active: &Settings, cli_windowed: bool) -> View {
-    let mut p = Painter::new(c);
+    view_with_rim(
+        c,
+        menu,
+        active,
+        cli_windowed,
+        crate::canvas::RimAnim::default(),
+    )
+}
+
+/// Display options menu with explicit rim halo animation state.
+pub fn view_with_rim(
+    c: Canvas,
+    menu: &DisplayMenu,
+    active: &Settings,
+    cli_windowed: bool,
+    rim: crate::canvas::RimAnim,
+) -> View {
+    let mut p = Painter::new(c).with_rim(rim);
     chrome::background(&mut p, chrome::SELECT_BACKDROP);
 
     // Header plate.
@@ -396,8 +484,8 @@ pub fn view(c: Canvas, menu: &DisplayMenu, active: &Settings, cli_windowed: bool
             } else {
                 hex(0x6d5099, 0.75)
             };
-            p.fill([VALUE_X, y], [316.0, 50.0], MID, box_border);
-            p.fill([VALUE_X, y], [312.0, 46.0], MID, hex(0x120624, 1.0));
+            p.fill([VALUE_X, y], [316.0, 40.0], MID, box_border);
+            p.fill([VALUE_X, y], [312.0, 36.0], MID, hex(0x120624, 1.0));
             p.text_fit(
                 row_value(r, menu),
                 [VALUE_X, y],
@@ -435,9 +523,10 @@ pub fn view(c: Canvas, menu: &DisplayMenu, active: &Settings, cli_windowed: bool
     } else {
         "ADJUST SETTINGS THEN PRESS APPLY"
     };
+    let status_y = if ROWS.len() > 4 { 236.0 } else { 210.0 };
     p.text(
         status,
-        [0.0, 210.0],
+        [0.0, status_y],
         11.0,
         hex(0xd8d8f0, 0.85),
         Align::Center,
@@ -542,6 +631,9 @@ mod tests {
         m.open_from(&saved, vec![[1280, 720], [1920, 1080]]);
         assert_eq!(row_value(DisplayRow::DisplayMode, &m), "BORDERLESS");
         assert_eq!(row_value(DisplayRow::Resolution, &m), "AUTO");
+        assert_eq!(row_value(DisplayRow::RenderScale, &m), "100%");
+        assert_eq!(row_value(DisplayRow::Msaa, &m), "4X");
+        assert_eq!(row_value(DisplayRow::Effects, &m), "HIGH");
         assert_eq!(row_value(DisplayRow::VSync, &m), "ON");
         assert!(!m.is_dirty(&saved));
 
@@ -569,6 +661,37 @@ mod tests {
             assert_eq!(row_value(DisplayRow::Resolution, &m), "1920x1080");
         }
 
+        // Step RenderScale down by 5% increments (100% -> 95% -> 90% -> 85%) and back up.
+        let scale_idx = ROWS
+            .iter()
+            .position(|&r| r == DisplayRow::RenderScale)
+            .unwrap();
+        m.row = scale_idx;
+        m.adjust(1);
+        assert_eq!(row_value(DisplayRow::RenderScale, &m), "100%");
+        m.adjust(-1);
+        assert_eq!(row_value(DisplayRow::RenderScale, &m), "95%");
+        m.adjust(-1);
+        assert_eq!(row_value(DisplayRow::RenderScale, &m), "90%");
+        m.adjust(-1);
+        assert_eq!(row_value(DisplayRow::RenderScale, &m), "85%");
+        m.adjust(1);
+        assert_eq!(m.render_scale, 90);
+
+        // Cycle MSAA across 4X -> OFF -> 2X -> 4X.
+        let msaa_idx = ROWS.iter().position(|&r| r == DisplayRow::Msaa).unwrap();
+        m.row = msaa_idx;
+        m.adjust(1);
+        assert_eq!(row_value(DisplayRow::Msaa, &m), "OFF");
+        m.adjust(1);
+        assert_eq!(row_value(DisplayRow::Msaa, &m), "2X");
+
+        // Toggle Effects quality High -> Low.
+        let fx_idx = ROWS.iter().position(|&r| r == DisplayRow::Effects).unwrap();
+        m.row = fx_idx;
+        m.adjust(1);
+        assert_eq!(row_value(DisplayRow::Effects, &m), "LOW");
+
         // Toggle VSync on its row.
         let vsync_idx = ROWS.iter().position(|&r| r == DisplayRow::VSync).unwrap();
         m.row = vsync_idx;
@@ -579,9 +702,49 @@ mod tests {
         assert_eq!(committed.display_mode, DisplayMode::Borderless);
         m.apply_to(&mut committed);
         assert_eq!(committed.display_mode, DisplayMode::Fullscreen);
+        assert_eq!(committed.render_scale, 90);
+        assert_eq!(committed.msaa_samples, 2);
+        assert_eq!(committed.effects_quality, EffectsQuality::Low);
         assert!(!committed.vsync);
         assert!(!m.is_dirty(&committed));
         assert!(m.applied);
+    }
+
+    #[test]
+    fn render_scale_steps_by_5_percent_and_clamps_without_wrapping() {
+        let legacy = Settings {
+            render_scale: 67,
+            ..Settings::default()
+        };
+        let mut m = DisplayMenu::default();
+        m.open_from(&legacy, vec![]);
+        assert_eq!(m.render_scale, 65);
+        assert_eq!(row_value(DisplayRow::RenderScale, &m), "65%");
+
+        let scale_idx = ROWS
+            .iter()
+            .position(|&r| r == DisplayRow::RenderScale)
+            .unwrap();
+        m.row = scale_idx;
+        m.adjust(1);
+        assert_eq!(row_value(DisplayRow::RenderScale, &m), "70%");
+
+        for expected in [65, 60, 55, 50, 50, 50] {
+            m.adjust(-1);
+            assert_eq!(m.render_scale, expected);
+            assert_eq!(
+                row_value(DisplayRow::RenderScale, &m),
+                format!("{expected}%")
+            );
+        }
+        for expected in [55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 100] {
+            m.adjust(1);
+            assert_eq!(m.render_scale, expected);
+            assert_eq!(
+                row_value(DisplayRow::RenderScale, &m),
+                format!("{expected}%")
+            );
+        }
     }
 
     #[test]

@@ -107,9 +107,10 @@ impl VideoLayer {
         }
     }
 
-    /// Scales video brightness (`0.0..=1.0`, display RGB multiplier before gamma).
-    pub(crate) fn set_brightness(&mut self, queue: &wgpu::Queue, brightness: f32) {
-        crate::stage_gpu::write_brightness(queue, &self.uniform, &mut self.brightness, brightness);
+    /// Scales video brightness (`0.0..=1.0`, display RGB multiplier before gamma). Returns `true`
+    /// when the uniform value changed.
+    pub(crate) fn set_brightness(&mut self, queue: &wgpu::Queue, brightness: f32) -> bool {
+        crate::stage_gpu::write_brightness(queue, &self.uniform, &mut self.brightness, brightness)
     }
 
     /// Upload one frame (`planes` = Y, U, V, tightly packed); textures are recreated when the size changes.
@@ -194,6 +195,11 @@ impl VideoLayer {
             textures,
             bind,
         }
+    }
+
+    /// At least one video frame has been uploaded.
+    pub(crate) fn has_frame(&self) -> bool {
+        self.planes.is_some()
     }
 
     /// A frame is uploaded and the layer is visible.

@@ -381,6 +381,8 @@ impl FxLayer {
     fn draw(&self, pass: &mut wgpu::RenderPass, masked: bool, behind: bool) {
         let Some(bind) = &self.bind else { return };
         let runs = if behind { &self.behind } else { &self.runs };
+        let mut bound = false;
+        let mut current: Option<FxBlend> = None;
         for &(blend, start, end) in runs {
             let pipeline = match (blend, masked) {
                 (FxBlend::Masked, true) => &self.masked,
@@ -388,9 +390,15 @@ impl FxLayer {
                 (FxBlend::Translucent, false) => &self.translucent,
                 _ => continue,
             };
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind, &[]);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            if !bound {
+                pass.set_bind_group(0, bind, &[]);
+                pass.set_vertex_buffer(0, self.vertices.slice(..));
+                bound = true;
+            }
+            if current != Some(blend) {
+                pass.set_pipeline(pipeline);
+                current = Some(blend);
+            }
             pass.draw(start..end, 0..1);
         }
     }

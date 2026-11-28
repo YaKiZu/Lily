@@ -157,6 +157,7 @@ impl Canvas {
     }
 
     /// Filled convex polygon clipped to the round screen; `colors` per point or one flat colour.
+    /// Slanted edges on quad panels receive a 1 px outward alpha feather to smooth diagonal seams.
     pub fn panel(&self, v: &mut View, points: &[[f32; 2]], colors: &[Rgba]) {
         let Some(&flat) = colors.first() else { return };
         let poly: Vec<_> = points
@@ -164,11 +165,48 @@ impl Canvas {
             .enumerate()
             .map(|(i, &p)| (self.shift(p), colors.get(i).copied().unwrap_or(flat)))
             .collect();
-        let clipped = clip(&poly, &disc());
-        if clipped.len() >= 3 {
-            v.poly(
-                clipped.iter().map(|&(p, _)| self.on_circle(p)).collect(),
-                clipped.iter().map(|&(_, c)| self.fade(c)).collect(),
+        let emit_clipped = |poly: &[([f32; 2], Rgba)], v: &mut View| {
+            let clipped = clip(poly, &disc());
+            if clipped.len() >= 3 {
+                v.poly(
+                    clipped.iter().map(|&(p, _)| self.on_circle(p)).collect(),
+                    clipped.iter().map(|&(_, c)| self.fade(c)).collect(),
+                );
+            }
+        };
+        emit_clipped(&poly, v);
+        if poly.len() != 4 {
+            return;
+        }
+        let cx = poly.iter().map(|(p, _)| p[0]).sum::<f32>() * 0.25;
+        let cy = poly.iter().map(|(p, _)| p[1]).sum::<f32>() * 0.25;
+        let aa = 1.0 / self.place([cx, cy]).scale.max(1e-4);
+        for i in 0..4 {
+            let (a, ca) = poly[i];
+            let (b, cb) = poly[(i + 1) % 4];
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            if dx.abs() <= 1e-3 || dy.abs() <= 1e-3 {
+                continue;
+            }
+            let len = dx.hypot(dy);
+            let (mut nx, mut ny) = (dy / len, -dx / len);
+            let mx = (a[0] + b[0]) * 0.5 - cx;
+            let my = (a[1] + b[1]) * 0.5 - cy;
+            if nx * mx + ny * my < 0.0 {
+                nx = -nx;
+                ny = -ny;
+            }
+            let (ox, oy) = (nx * aa, ny * aa);
+            let ea = [ca[0], ca[1], ca[2], 0.0];
+            let eb = [cb[0], cb[1], cb[2], 0.0];
+            emit_clipped(
+                &[
+                    (a, ca),
+                    (b, cb),
+                    ([b[0] + ox, b[1] + oy], eb),
+                    ([a[0] + ox, a[1] + oy], ea),
+                ],
+                v,
             );
         }
     }

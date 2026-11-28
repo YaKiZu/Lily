@@ -265,13 +265,21 @@ fn shade(in: VsOut) -> vec4<f32> {
 @fragment
 fn fs_additive(in: VsOut) -> @location(0) vec4<f32> {
     let c = shade(in);
-    return vec4<f32>(c.rgb * c.a, 0.0);
+    let rgb = c.rgb * c.a;
+    if c.a <= 0.0 || max(rgb.r, max(rgb.g, rgb.b)) <= 0.0005 {
+        discard;
+    }
+    return vec4<f32>(rgb, 0.0);
 }
 
 // BLEND_Translucent: SrcAlpha / InvSrcAlpha.
 @fragment
 fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
-    return shade(in);
+    let c = shade(in);
+    if c.a <= 0.001 {
+        discard;
+    }
+    return c;
 }
 
 // BLEND_Masked: opaque where the opacity mask reaches the clip value.

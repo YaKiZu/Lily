@@ -28,8 +28,14 @@ const MANUAL_TEXT: u32 = 0x9287bf;
 const DECIDE_BTN: u32 = 0xe50485;
 
 /// The mode select screen `t` seconds after it appeared.
+#[cfg(test)]
 pub fn view(c: Canvas, t: f32, who: &chrome::Player) -> View {
-    let mut p = Painter::new(c);
+    view_with_rim(c, t, who, crate::canvas::RimAnim::idle(t))
+}
+
+/// The mode select screen with explicit rim halo animation state.
+pub fn view_with_rim(c: Canvas, t: f32, who: &chrome::Player, rim: crate::canvas::RimAnim) -> View {
+    let mut p = Painter::new(c).with_rim(rim);
     chrome::background(&mut p, chrome::MODE_BACKDROP);
     // The mode art in a ring around the dial.
     art_ring(&mut p, t);
@@ -143,14 +149,15 @@ fn pills(p: &mut Painter, t: f32) {
 /// The GO area and the arrow buttons at the bottom of the rim.
 fn bottom(p: &mut Painter) {
     // The trapezoid fills the lower half of the texture; drawn twice for the solid pink.
-    for _ in 0..2 {
-        p.tex(
-            "uT_CMbtn005",
-            [0.0, 420.0],
-            [330.0, 330.0],
-            hex(DECIDE_BTN, 1.0),
-        );
-    }
+    chrome::glow_wedge(
+        p,
+        [0.0, 420.0],
+        [330.0, 330.0],
+        0.0,
+        hex(DECIDE_BTN, 1.0),
+        Some(Action::Confirm),
+        2,
+    );
     chrome::icon(p, Icon::Go, [-20.0, 487.0], 40.0, 0.0);
     p.text("GO", [22.0, 487.0], 27.0, WHITE, Align::Center);
     for (deg, icon) in [(27.0, Icon::Left), (-27.0, Icon::Right)] {
@@ -226,7 +233,7 @@ mod tests {
             .filter_map(|i| match i {
                 crate::ui::Item::Image {
                     key, rect, tint, ..
-                } if key.ends_with("uT_CMbtn005") && rect.w / scale < 250.0 => Some((*rect, *tint)),
+                } if key.contains("uT_CMbtn0") && rect.w / scale < 250.0 => Some((*rect, *tint)),
                 _ => None,
             })
             .collect();

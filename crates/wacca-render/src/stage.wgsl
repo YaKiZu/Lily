@@ -10,6 +10,8 @@ struct View {
     viewport: vec4<f32>,
     // View.GameTime, MPC_BpmSignal pulse, PercentageAlpha, WidthGradation.
     params: vec4<f32>,
+    // x: played fraction, yz: stage target origin (px) in output coordinates.
+    hud: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -78,7 +80,7 @@ fn fs_lane(in: VsOut) -> @location(0) vec4<f32> {
     let time = view.params.x;
     // Faint scrolling noise (judge-line texture b) and the screen-space ring colour's alpha.
     let noise = textureSample(judge_line, wrap_samp, vec2<f32>(2.0 * u, 10.0 * v + 5.0 * time)).b;
-    let screen = (in.pos.xy - view.viewport.xy) * view.viewport.zw;
+    let screen = ((in.pos.xy + view.hud.yz) - view.viewport.xy) * view.viewport.zw;
     let ring = textureSample(judge_color, wrap_samp, screen);
     let n = clamp(pow(max(1.0 - v, 0.0), 9.0) * noise, 0.0, 0.003) + clamp(ring.a, 0.0, 0.0015);
     let base = B_COLOR_5 - n;

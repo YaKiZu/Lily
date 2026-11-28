@@ -14,8 +14,8 @@ android {
         // AAudio (cpal's Android backend) needs 26.
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.2.4"
+        versionCode = 7
+        versionName = "0.4.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

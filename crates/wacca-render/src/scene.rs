@@ -774,6 +774,41 @@ mod tests {
         assert!(cx(style::SCORE_LABEL_COLOR) < 0.0);
         assert!(cx([0.1, 0.4, 1.0, 1.0]) > 0.0);
         assert!(cx(style::TITLE_COLOR) > cx([0.1, 0.4, 1.0, 1.0]));
+
+        // Radial centring on the projected pink judgement ring (`RING_PEAK_V`) while preserving
+        // exact angular placements (-13.8°, 0°, 22°, 46°).
+        let corner_pt = crate::stage::lane_point(15.0, crate::stage::RING_PEAK_V);
+        let [px_x, px_y] = crate::camera::project(crate::camera::world_to_view(corner_pt));
+        let ring_r = px_x.hypot(px_y);
+        assert!((style::RIM_RING_RADIUS - ring_r).abs() < 0.002);
+        let rad_mid = |c: style::Rgba| {
+            let mut min_r = f32::MAX;
+            let mut max_r = 0.0f32;
+            for q in v.iter().filter(|p| p.color == c) {
+                let r = q.pos[0].hypot(q.pos[1]);
+                min_r = min_r.min(r);
+                max_r = max_r.max(r);
+            }
+            0.5 * (min_r + max_r)
+        };
+        assert!((rad_mid(style::SCORE_LABEL_COLOR) - style::RIM_RING_RADIUS).abs() < 0.002);
+        assert!((rad_mid([0.1, 0.4, 1.0, 1.0]) - style::RIM_RING_RADIUS).abs() < 0.002);
+        assert!((rad_mid(style::TITLE_COLOR) - style::RIM_RING_RADIUS).abs() < 0.002);
+        let ang_deg = |c: style::Rgba| {
+            let p: Vec<_> = v.iter().filter(|q| q.color == c).collect();
+            let mx = p.iter().map(|q| q.pos[0]).sum::<f32>() / p.len() as f32;
+            let my = p.iter().map(|q| q.pos[1]).sum::<f32>() / p.len() as f32;
+            mx.atan2(my).to_degrees()
+        };
+        assert!((ang_deg(style::SCORE_LABEL_COLOR) - style::SCORE_LABEL_AT.0).abs() < 0.5);
+        assert!((ang_deg([0.1, 0.4, 1.0, 1.0]) - style::DIFFICULTY_AT.0).abs() < 0.5);
+        assert!((ang_deg(style::TITLE_COLOR) - style::TITLE_AT.0).abs() < 0.5);
+        assert!(
+            (style::SCORE_RADIUS - style::RIM_RING_RADIUS - style::SCORE_DIGIT_H * 4.0 / 98.0)
+                .abs()
+                < 1e-6
+        );
+        assert!((rad_mid(style::SCORE_COLOR) - style::SCORE_RADIUS).abs() < 0.002);
         // Gauge: track, half fill from the left, the norma mark at 70 %, two end caps.
         assert_eq!(count(&v, style::GAUGE_TRACK), 6);
         let fill: Vec<_> = v.iter().filter(|p| p.color == style::GAUGE_FILL).collect();

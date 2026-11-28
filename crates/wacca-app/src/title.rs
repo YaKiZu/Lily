@@ -29,11 +29,17 @@ const COPYRIGHT: &str = "Marvelous Inc. / Supported by HARDCORE TANO*C";
 /// Light grey of the edge texts.
 const EDGE_TEXT: u32 = 0xd8d8f0;
 /// Shown on the left rim of the title screen (independent of workspace `CARGO_PKG_VERSION`).
-pub const DISPLAY_VERSION: &str = "0.3.0";
+pub const DISPLAY_VERSION: &str = "0.4.0";
 
 /// The title screen `t` seconds after it appeared. Any tap starts.
+#[cfg(test)]
 pub fn view(c: Canvas, t: f32) -> View {
-    let mut p = Painter::new(c);
+    view_with_rim(c, t, crate::canvas::RimAnim::idle(t))
+}
+
+/// Title / attract screen with continuous rim halo animation and press flash.
+pub fn view_with_rim(c: Canvas, t: f32, rim: crate::canvas::RimAnim) -> View {
+    let mut p = Painter::new(c).with_rim(rim);
     p.fill([0.0, 0.0], [1080.0, 1080.0], MID, hex(BACKDROP, 1.0));
     // Glow behind the character.
     glow(&mut p, [0.0, -40.0], 900.0, [0.45, 0.05, 0.9, 1.0], t);
@@ -99,7 +105,7 @@ pub fn view(c: Canvas, t: f32) -> View {
         (14.0f32, "OPTIONS", Action::DisplayOptions),
     ] {
         let wedge_deg = 180.0 + offset_deg;
-        chrome::rim_wedge(&mut p, wedge_deg, 170.0, chrome::MENU_BTN);
+        chrome::rim_wedge_for(&mut p, wedge_deg, 170.0, chrome::MENU_BTN, Some(action));
         p.text_turned(
             label,
             chrome::rim_point(wedge_deg, chrome::WEDGE_CONTENT_RADIUS, 0.0),
@@ -285,14 +291,15 @@ fn arc_text(p: &mut Painter, s: &str, r: f32, start: f32, advance: f32, size: f3
 /// The glowing START area at the bottom of the rim (the decide wedge of `BP_Circle_menu_btn`).
 fn start_button(p: &mut Painter) {
     // The trapezoid fills the lower half of the texture; drawn twice for the solid pink.
-    for _ in 0..2 {
-        p.tex(
-            "uT_CMbtn005",
-            [0.0, 440.0],
-            [300.0, 300.0],
-            hex(START_BTN, 1.0),
-        );
-    }
+    chrome::glow_wedge(
+        p,
+        [0.0, 440.0],
+        [300.0, 300.0],
+        0.0,
+        hex(START_BTN, 1.0),
+        Some(Action::Confirm),
+        2,
+    );
     chrome::icon(p, Icon::Go, [-60.0, 475.0], 44.0, 0.0);
     p.text("START", [19.0, 475.0], 32.0, WHITE, Align::Center);
 }
@@ -378,8 +385,8 @@ mod tests {
                 })
                 .collect()
         };
-        let blue_wedges = wedge_rects(chrome::MENU_BTN);
-        let purple_wedges = wedge_rects(chrome::EXIT_BTN);
+        let blue_wedges = wedge_rects(chrome::rim_halo_tint(chrome::MENU_BTN, 1.0, 0.0));
+        let purple_wedges = wedge_rects(chrome::rim_halo_tint(chrome::EXIT_BTN, 1.0, 0.0));
         assert_eq!(blue_wedges.len(), 2);
         assert_eq!(purple_wedges.len(), 1);
         for w in blue_wedges.iter().chain(purple_wedges.iter()) {
@@ -500,6 +507,6 @@ mod tests {
         assert_eq!(turned.len(), 2);
         assert!(turned.iter().all(|a| (a - 90.0).abs() < 2.0), "{turned:?}");
         let texts = view(Canvas::fit(1080.0, 1920.0), 1.0).texts().concat();
-        assert!(texts.contains("HARDCORETANO*C") && texts.contains("Ver.0.3.0"));
+        assert!(texts.contains("HARDCORETANO*C") && texts.contains("Ver.0.4.0"));
     }
 }

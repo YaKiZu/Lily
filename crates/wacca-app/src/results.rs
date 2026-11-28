@@ -119,6 +119,11 @@ const STAMP_LEN: f32 = 0.3;
 const FOOTER_AT: f32 = 8.4;
 pub const GO_AT: f32 = 11.0;
 
+/// Whether the results entry animation has completed (all final values and buttons are settled).
+pub fn is_settled(t: f32) -> bool {
+    t >= GO_AT
+}
+
 const PANEL: Rgba = [0.95, 0.95, 0.94, 1.0];
 const PANEL_LOW: Rgba = [0.86, 0.86, 0.87, 1.0];
 const DARK: Rgba = [0.24, 0.24, 0.25, 0.95];
@@ -255,7 +260,18 @@ fn ui_tex(name: &str) -> String {
 }
 
 /// Results for `s`, `t` seconds after the screen appeared.
+#[cfg(test)]
 pub fn view(s: &Summary, menu: crate::canvas::Canvas, t: f32) -> View {
+    view_with_rim(s, menu, t, crate::canvas::RimAnim::idle(t))
+}
+
+/// Results for `s` with explicit rim halo animation state.
+pub fn view_with_rim(
+    s: &Summary,
+    menu: crate::canvas::Canvas,
+    t: f32,
+    rim: crate::canvas::RimAnim,
+) -> View {
     let mut v = View::default();
     let c = Canvas::new(menu);
     circle::background(&mut v, &c);
@@ -270,13 +286,14 @@ pub fn view(s: &Summary, menu: crate::canvas::Canvas, t: f32) -> View {
     list(&mut v, &c.moved([0.6 * d, 0.8 * d], e), s, t);
     rank(&mut v, &c, s.result.grade, t);
     footer(&mut v, &c.moved([0.0, 0.0], ease(t, FOOTER_AT, 0.3)), s);
-    // The user plate stays on top, as on every menu.
-    let mut p = Painter::new(menu);
-    if t >= GO_AT {
+    // The user plate and circle-rim GO / RETRY tabs stay on top under `circle_mask`, as on every menu.
+    let mut p = Painter::new(menu).with_rim(rim);
+    if is_settled(t) {
         chrome::retry_tab(&mut p);
         chrome::go(&mut p);
     }
     chrome::user_plate(&mut p, &s.player);
+    p.circle_mask();
     let top = p.finish();
     v.items.extend(top.items);
     v.buttons.extend(top.buttons);
@@ -881,5 +898,103 @@ mod tests {
         assert!(t.contains(&"GIVEN UP") && t.contains(&"AUTOPLAY: NOT SAVED"));
         assert!(images(&v).contains(&"UI/Textures/FONT/uT_FTclear_095"));
         assert!(!images(&v).iter().any(|k| k.contains("RTrateUP")));
+    }
+
+    #[test]
+    fn settled_threshold_and_buttons_align_along_circle_rim() {
+        use crate::canvas::CIRCLE_R;
+
+        assert!(!is_settled(GO_AT - 0.01));
+        assert!(is_settled(GO_AT));
+
+        for (w, h) in [(900.0, 1600.0), (1920.0, 1080.0)] {
+            let c = crate::canvas::Canvas::fit(w, h);
+            let center = c.pt([0.0, 0.0]);
+            let scale = c.ring().scale;
+            let footer_bottom_y = center[1] + 390.0 * scale;
+
+            let v = view(&summary(true), c, GO_AT);
+            // Both GO and RETRY sit at WEDGE_RADIUS, reach CIRCLE_R so they hug the circle border,
+            // and are clipped cleanly by `circle_mask()` (`uT_Mask00` drawn after both wedges).
+            let mut last_wedge_idx = None;
+            let mut mask_idx = None;
+            let mut wedges = Vec::new();
+            for (idx, item) in v.items.iter().enumerate() {
+                if let Item::Image { key, rect, .. } = item {
+                    if key.ends_with("uT_CMbtn005") {
+                        wedges.push(*rect);
+                        last_wedge_idx = Some(idx);
+                    } else if key.ends_with("uT_Mask00") {
+                        mask_idx = Some(idx);
+                    }
+                }
+            }
+            assert_eq!(wedges.len(), 2);
+            let last_wedge = last_wedge_idx.expect("GO/RETRY halo wedges");
+            let mask = mask_idx.expect("circle_mask must clip outer rim wedges on Results");
+            assert!(mask > last_wedge, "circle_mask must be drawn over wedges");
+            for rect in wedges {
+                let r = (rect.x + rect.w / 2.0 - center[0])
+                    .hypot(rect.y + rect.h / 2.0 - center[1])
+                    / scale;
+                assert!((r - chrome::WEDGE_RADIUS).abs() < 1e-2);
+                assert!(r + chrome::WEDGE_HEIGHT / 2.0 >= CIRCLE_R);
+            }
+
+            // Hitboxes clear the footer, stay centred inside CIRCLE_R, and don't overlap.
+            let go_rect = v
+                .buttons
+                .iter()
+                .find(|(_, a)| *a == Action::Confirm)
+                .unwrap()
+                .0;
+            let retry_rect = v
+                .buttons
+                .iter()
+                .find(|(_, a)| *a == Action::Retry)
+                .unwrap()
+                .0;
+            for rect in [go_rect, retry_rect] {
+                let mid = [rect.x + rect.w / 2.0, rect.y + rect.h / 2.0];
+                let r = (mid[0] - center[0]).hypot(mid[1] - center[1]) / scale;
+                assert!(
+                    (r - chrome::WEDGE_RADIUS).abs() < 1e-2,
+                    "hitbox centre r={r} != {} (canvas {w}x{h})",
+                    chrome::WEDGE_RADIUS
+                );
+                assert!(
+                    rect.y > footer_bottom_y,
+                    "button top y={} overlaps footer bottom y={footer_bottom_y}",
+                    rect.y
+                );
+            }
+            assert!(go_rect.x + go_rect.w < retry_rect.x);
+
+            // Icons, labels, and rim midpoints of GO and RETRY sit cleanly inside their hitboxes.
+            assert_eq!(
+                v.hit(c.pt(chrome::rim_point(0.0, chrome::WEDGE_CONTENT_RADIUS, -20.0))),
+                Some(Action::Confirm)
+            );
+            assert_eq!(
+                v.hit(c.pt(chrome::rim_point(0.0, chrome::WEDGE_CONTENT_RADIUS, 22.0))),
+                Some(Action::Confirm)
+            );
+            assert_eq!(
+                v.hit(c.pt(chrome::rim_point(
+                    chrome::RETRY_DEGREES,
+                    chrome::WEDGE_CONTENT_RADIUS,
+                    -25.0
+                ))),
+                Some(Action::Retry)
+            );
+            assert_eq!(
+                v.hit(c.pt(chrome::rim_point(
+                    chrome::RETRY_DEGREES,
+                    chrome::WEDGE_CONTENT_RADIUS,
+                    19.0
+                ))),
+                Some(Action::Retry)
+            );
+        }
     }
 }

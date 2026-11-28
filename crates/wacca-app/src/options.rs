@@ -330,6 +330,7 @@ fn draw_character(p: &mut Painter, t: f32) {
 /// pages of the four rows; the OPTIONS tab turns the page (the original opens its option wheel
 /// there). The selected row (keyboard) is flanked by arrows; tapping left / right of a value's
 /// centre steps it down / up.
+#[cfg(test)]
 pub fn view(
     c: crate::canvas::Canvas,
     menu: &OptionsMenu,
@@ -339,7 +340,31 @@ pub fn view(
     who: &chrome::Player,
     (live_monitor, t): (bool, f32),
 ) -> View {
-    let mut p = Painter::new(c);
+    view_with_rim(
+        c,
+        menu,
+        (s, autoplay),
+        list,
+        save,
+        who,
+        (live_monitor, t),
+        crate::canvas::RimAnim::idle(t),
+    )
+}
+
+/// Confirmation options screen with explicit rim halo animation state.
+#[allow(clippy::too_many_arguments)]
+pub fn view_with_rim(
+    c: crate::canvas::Canvas,
+    menu: &OptionsMenu,
+    (s, autoplay): (&Settings, bool),
+    list: &SongList,
+    save: &SaveData,
+    who: &chrome::Player,
+    (live_monitor, t): (bool, f32),
+    rim_anim: crate::canvas::RimAnim,
+) -> View {
+    let mut p = Painter::new(c).with_rim(rim_anim);
     chrome::background(&mut p, chrome::SELECT_BACKDROP);
     draw_character(&mut p, t);
     p.tex_ex(
@@ -507,7 +532,13 @@ fn rim(p: &mut Painter) {
     chrome::go(p);
     chrome::difficulty(p);
     chrome::back(p);
-    chrome::rim_wedge(p, OPTIONS_DEG, 175.0, chrome::OPTIONS_BTN);
+    chrome::rim_wedge_for(
+        p,
+        OPTIONS_DEG,
+        175.0,
+        chrome::OPTIONS_BTN,
+        Some(Action::Pick(NEXT_PAGE)),
+    );
     chrome::icon(
         p,
         Icon::Options,
@@ -884,7 +915,7 @@ mod tests {
             .filter_map(|i| match i {
                 crate::ui::Item::Image {
                     key, rect, tint, ..
-                } if key.ends_with("uT_CMbtn005") && rect.w / scale < 250.0 => Some((*rect, *tint)),
+                } if key.contains("uT_CMbtn0") && rect.w / scale < 250.0 => Some((*rect, *tint)),
                 _ => None,
             })
             .collect();

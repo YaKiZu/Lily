@@ -174,13 +174,28 @@ impl View {
         align: Align,
         face: Face,
     ) {
+        self.text_face_in(text, at, px, color, align, None, face);
+    }
+
+    /// One line in `face`, optionally fitted with an ellipsis inside `max_width`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_face_in(
+        &mut self,
+        text: impl Into<String>,
+        at: [f32; 2],
+        px: f32,
+        color: Rgba,
+        align: Align,
+        max_width: Option<f32>,
+        face: Face,
+    ) {
         self.items.push(Item::Text {
             text: text.into(),
             at,
             px,
             color,
             align,
-            max_width: None,
+            max_width,
             face,
         });
     }

@@ -53,6 +53,9 @@ fn fs_display(in: VsOut) -> @location(0) vec4<f32> {
     let rho = length(in.uv * 2.0 - 1.0);
     let aa = max(fwidth(rho) * 1.5, 0.012);
     let alpha = 1.0 - smoothstep(0.994 - aa, 0.994, rho);
+    if alpha <= 0.0 {
+        return vec4<f32>(0.0);
+    }
     if params.brightness <= 0.0 {
         return vec4<f32>(0.0, 0.0, 0.0, alpha);
     }

@@ -59,6 +59,9 @@ fn disc_alpha(uv: vec2<f32>) -> f32 {
 @fragment
 fn fs_display(in: VsOut) -> @location(0) vec4<f32> {
     let alpha = disc_alpha(in.uv);
+    if alpha <= 0.0 {
+        return vec4<f32>(0.0);
+    }
     if params.brightness <= 0.0 {
         return vec4<f32>(0.0, 0.0, 0.0, alpha);
     }

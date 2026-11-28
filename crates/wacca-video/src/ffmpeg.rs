@@ -100,6 +100,14 @@ pub fn decode_args(seek: f64, size: Option<u32>) -> Vec<String> {
         "-hide_banner",
         "-loglevel",
         "error",
+        "-probesize",
+        "262144",
+        "-analyzeduration",
+        "0",
+        "-fflags",
+        "+nobuffer",
+        "-flags",
+        "low_delay",
         "-filter_threads",
         "1",
         "-threads",
@@ -129,7 +137,7 @@ mod tests {
     fn args_for_plain_decode() {
         assert_eq!(
             decode_args(0.0, None).join(" "),
-            "-hide_banner -loglevel error -filter_threads 1 -threads 1 -f mpegvideo -i pipe:0 -an -f rawvideo -pix_fmt yuv420p pipe:1"
+            "-hide_banner -loglevel error -probesize 262144 -analyzeduration 0 -fflags +nobuffer -flags low_delay -filter_threads 1 -threads 1 -f mpegvideo -i pipe:0 -an -f rawvideo -pix_fmt yuv420p pipe:1"
         );
     }
 

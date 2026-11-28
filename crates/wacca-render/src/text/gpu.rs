@@ -69,6 +69,7 @@ struct Materials {
     /// Bytes between uniform slots (>= the device's dynamic offset alignment).
     stride: u64,
     blocks: Vec<[[f32; 4]; PARAMS + 1]>,
+    scratch: Vec<u8>,
     buffer: wgpu::Buffer,
     uniforms: wgpu::BindGroup,
     textures: HashMap<Vec<String>, wgpu::BindGroup>,
@@ -100,6 +101,8 @@ pub struct TextRenderer {
     materials: Materials,
     vertices: Vec<OverlayVertex>,
     batches: Vec<Batch>,
+    line_scratch: String,
+    glyph_scratch: Vec<(GlyphKey, f32)>,
     buffer: wgpu::Buffer,
     size: [f32; 2],
 }
@@ -197,6 +200,8 @@ impl TextRenderer {
             materials: Materials::new(device, format),
             vertices: Vec::new(),
             batches: Vec::new(),
+            line_scratch: String::new(),
+            glyph_scratch: Vec::new(),
             buffer: vertex_buffer(device, MIN_BUFFER_BYTES),
             size: [1.0, 1.0],
         };
@@ -388,15 +393,27 @@ impl TextRenderer {
         face: Face,
     ) {
         let px = px.round().max(1.0);
-        let fonts = &self.fonts;
-        let advance = |c| fonts.advance(c, px, face);
-        let line = match max_width {
-            Some(max) => fit(text, max, advance).into_owned(),
-            None => text.to_string(),
-        };
-        for (r, uv) in self.glyph_quads(&line, at, px, align, face) {
-            self.quad(None, r, uv, color);
+        let mut line = std::mem::take(&mut self.line_scratch);
+        line.clear();
+        match max_width {
+            Some(max) => line.push_str(&fit(text, max, |c| self.fonts.advance(c, px, face))),
+            None => line.push_str(text),
         }
+        let baseline = self.prepare_glyphs(&line, at, px, align, face);
+        self.line_scratch = line;
+        let glyphs = std::mem::take(&mut self.glyph_scratch);
+        for &(key, pen) in &glyphs {
+            if let Some(g) = self.glyph(key) {
+                let r = Rect {
+                    x: pen + g.offset[0],
+                    y: baseline + g.offset[1],
+                    w: g.size[0],
+                    h: g.size[1],
+                };
+                self.quad(None, r, g.uv, color);
+            }
+        }
+        self.glyph_scratch = glyphs;
     }
 
     /// Like [`TextRenderer::text`] (without truncation), turned by `angle` radians (clockwise)
@@ -412,53 +429,50 @@ impl TextRenderer {
     ) {
         let px = px.round().max(1.0);
         let (sin, cos) = angle.sin_cos();
-        for (r, uv) in self.glyph_quads(text, at, px, align, Face::Ui) {
-            let (dx, dy) = (r.x + r.w / 2.0 - at[0], r.y + r.h / 2.0 - at[1]);
-            let c = [at[0] + dx * cos - dy * sin, at[1] + dx * sin + dy * cos];
-            let turned = Rect {
-                x: c[0] - r.w / 2.0,
-                y: c[1] - r.h / 2.0,
-                ..r
-            };
-            self.quad_turned(None, turned, angle, uv, color);
-        }
-    }
-
-    /// Screen rectangle and atlas uv of each visible glyph of one line (`px` already rounded).
-    fn glyph_quads(
-        &mut self,
-        line: &str,
-        at: [f32; 2],
-        px: f32,
-        align: Align,
-        face: Face,
-    ) -> Vec<(Rect, [f32; 4])> {
-        let fonts = &self.fonts;
-        let advance = |c| fonts.advance(c, px, face);
-        let mut x = align_x(at[0], measure(line, advance), align);
-        let baseline = (at[1] + fonts.ascent(px, face)).round();
-        let glyphs: Vec<_> = line
-            .chars()
-            .map(|c| {
-                let pen = x;
-                x += fonts.advance(c, px, face);
-                let (i, id) = fonts.glyph_key(c, face);
-                ((i, id, px as u32), pen.round())
-            })
-            .collect();
-        glyphs
-            .into_iter()
-            .filter_map(|(key, pen)| {
-                let g = self.glyph(key)?;
+        let baseline = self.prepare_glyphs(text, at, px, align, Face::Ui);
+        let glyphs = std::mem::take(&mut self.glyph_scratch);
+        for &(key, pen) in &glyphs {
+            if let Some(g) = self.glyph(key) {
                 let r = Rect {
                     x: pen + g.offset[0],
                     y: baseline + g.offset[1],
                     w: g.size[0],
                     h: g.size[1],
                 };
-                Some((r, g.uv))
-            })
-            .collect()
+                let (dx, dy) = (r.x + r.w / 2.0 - at[0], r.y + r.h / 2.0 - at[1]);
+                let c = [at[0] + dx * cos - dy * sin, at[1] + dx * sin + dy * cos];
+                let turned = Rect {
+                    x: c[0] - r.w / 2.0,
+                    y: c[1] - r.h / 2.0,
+                    ..r
+                };
+                self.quad_turned(None, turned, angle, g.uv, color);
+            }
+        }
+        self.glyph_scratch = glyphs;
+    }
+
+    /// Lays out each character of `line` into `self.glyph_scratch` and returns the baseline `y`.
+    fn prepare_glyphs(
+        &mut self,
+        line: &str,
+        at: [f32; 2],
+        px: f32,
+        align: Align,
+        face: Face,
+    ) -> f32 {
+        self.glyph_scratch.clear();
+        let fonts = &self.fonts;
+        let advance = |c| fonts.advance(c, px, face);
+        let mut x = align_x(at[0], measure(line, advance), align);
+        let baseline = (at[1] + fonts.ascent(px, face)).round();
+        for c in line.chars() {
+            let pen = x;
+            x += fonts.advance(c, px, face);
+            let (i, id) = fonts.glyph_key(c, face);
+            self.glyph_scratch.push(((i, id, px as u32), pen.round()));
+        }
+        baseline
     }
 
     /// Register (or replace) an RGBA8 image under `key`. `rgba.len()` must be `w * h * 4`.
@@ -758,6 +772,7 @@ impl Materials {
             clamp: sampler("ui material clamp", wgpu::AddressMode::ClampToEdge),
             stride,
             blocks: Vec::new(),
+            scratch: Vec::new(),
             buffer,
             uniforms,
             textures: HashMap::new(),
@@ -803,13 +818,15 @@ impl Materials {
             let block = size_of::<[[f32; 4]; PARAMS + 1]>() as u64;
             self.uniforms = uniform_group(device, &self.uniform_layout, &self.buffer, block);
         }
-        let mut bytes = vec![0u8; need as usize];
+        let need_usize = need as usize;
+        self.scratch.resize(need_usize, 0);
+        self.scratch[..need_usize].fill(0);
         for (i, b) in self.blocks.iter().enumerate() {
             let at = i * self.stride as usize;
             let src: &[u8] = bytemuck::cast_slice(b);
-            bytes[at..at + src.len()].copy_from_slice(src);
+            self.scratch[at..at + src.len()].copy_from_slice(src);
         }
-        queue.write_buffer(&self.buffer, 0, &bytes);
+        queue.write_buffer(&self.buffer, 0, &self.scratch[..need_usize]);
     }
 }
 

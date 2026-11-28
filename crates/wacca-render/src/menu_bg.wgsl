@@ -6,7 +6,7 @@
 struct U {
     // Quad corners in clip space: x0, y0 (top left), x1, y1 (bottom right).
     rect: vec4<f32>,
-    // x = View.GameTime (seconds).
+    // x = View.GameTime (seconds), y = radial clip UV^2 (> 0 enables circular discard).
     time: vec4<f32>,
 };
 
@@ -49,8 +49,11 @@ fn rot(d: vec2<f32>, a: f32) -> vec2<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
-    let t = u.time.x;
     let d = uv - 0.5;
+    if u.time.y > 0.0 && dot(d, d) > u.time.y {
+        discard;
+    }
+    let t = u.time.x;
     let r = length(d);
     let mask = textureSample(t1, s, uv);
     var col = textureSample(t0, s, uv).rgb;

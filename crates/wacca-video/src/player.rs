@@ -6,7 +6,7 @@
 //! Dropping the player kills the child and joins the threads.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
@@ -15,10 +15,15 @@ use std::thread::JoinHandle;
 use crate::Error;
 use crate::ffmpeg::decode_args;
 use crate::schedule::{Step, frame_index, seek_secs, step};
-use crate::usm::{ChunkReader, SequenceHeader, sequence_header};
+use crate::usm::{
+    ChunkReader, SeekEntry, SequenceHeader, probe_stream, seek_entry_for_frame, valid_gop_chunk,
+};
 
 /// Decoded frames buffered between ffmpeg and the game.
 const QUEUE_FRAMES: usize = 4;
+/// Ceiling for CPU-side BGA decode dimensions (`width × height`): 720² stays sharper than the
+/// arcade cabinet's 675² play view while saving >55% decode/upload bandwidth on 3K displays.
+pub const MAX_DECODE_SIZE: u32 = 720;
 
 /// One decoded picture, `yuv420p` (Y plane, then U and V at half resolution).
 #[derive(Clone, PartialEq, Eq)]
@@ -59,6 +64,8 @@ pub struct VideoPlayer {
     path: PathBuf,
     ffmpeg: PathBuf,
     info: SequenceHeader,
+    /// Optional GOP entry points (`VIDEO_SEEKINFO`) for fast preview/rewind seeks.
+    seek_table: Vec<SeekEntry>,
     /// Output frame size (scaled or native).
     out: [u32; 2],
     scale: Option<u32>,
@@ -78,8 +85,9 @@ impl VideoPlayer {
     }
 
     /// Reads the stream header of `path` and, when `start_secs > 0.0`, immediately spawns `ffmpeg`
-    /// with `-ss` to decode from `start_secs`. When `start_secs <= 0.0`, decoding starts lazily at
-    /// the first [`frame_at`](Self::frame_at) or [`prepare_start`](Self::prepare_start).
+    /// starting at `start_secs` (jumping directly to the preceding GOP via `VIDEO_SEEKINFO` when
+    /// available). When `start_secs <= 0.0`, decoding starts lazily at the first
+    /// [`frame_at`](Self::frame_at) or [`prepare_start`](Self::prepare_start).
     pub fn open_at(
         path: &Path,
         ffmpeg: &Path,
@@ -90,13 +98,15 @@ impl VideoPlayer {
             path: path.to_path_buf(),
             source: e,
         })?;
-        let first = ChunkReader::new(BufReader::new(file))
-            .next_picture()?
-            .ok_or_else(|| Error::NoVideo(path.to_path_buf()))?;
-        let info = sequence_header(&first.payload)
+        let probe = probe_stream(&mut BufReader::new(file))?;
+        if !probe.has_video {
+            return Err(Error::NoVideo(path.to_path_buf()));
+        }
+        let info = probe
+            .sequence
             .ok_or_else(|| Error::NoSequenceHeader(path.to_path_buf()))?;
         let scale = size
-            .map(|s| (s & !1).max(2))
+            .map(|s| (s.min(MAX_DECODE_SIZE) & !1).max(2))
             .filter(|&s| s < info.width || s < info.height);
         let out = scale.map_or([info.width & !1, info.height & !1], |s| [s, s]);
         log::info!(
@@ -112,6 +122,7 @@ impl VideoPlayer {
             path: path.to_path_buf(),
             ffmpeg: ffmpeg.to_path_buf(),
             info,
+            seek_table: probe.seek_table,
             out,
             scale,
             decoder: None,
@@ -167,8 +178,16 @@ impl VideoPlayer {
         let pending_index = self.pending.as_ref().map(|f| f.index);
         let dec_state = self.decoder.as_ref().map(|d| (d.first, d.next, d.ended));
         if !can_reuse_at_start(self.shown.is_some(), pending_index, dec_state) {
-            self.shown = None;
+            if let Some(old) = self.shown.take() {
+                self.recycle(old);
+            }
             self.restart(0);
+        }
+    }
+
+    fn recycle(&self, f: Frame) {
+        if let Some(dec) = &self.decoder {
+            let _ = dec.recycle_tx.try_send(f.yuv);
         }
     }
 
@@ -187,27 +206,31 @@ impl VideoPlayer {
         if step(next, ended, target) == Step::Restart {
             self.restart(target);
         }
-        let dec = self.decoder.as_mut()?;
         loop {
             let f = match self.pending.take() {
                 Some(f) => f,
-                None => match dec.rx.try_recv() {
-                    Ok(f) => {
-                        dec.next = f.index + 1;
-                        f
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        if !dec.ended {
-                            log::info!("movie ended after frame {}", dec.next);
+                None => {
+                    let dec = self.decoder.as_mut()?;
+                    match dec.rx.try_recv() {
+                        Ok(f) => {
+                            dec.next = f.index + 1;
+                            f
                         }
-                        dec.ended = true;
-                        break;
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            if !dec.ended {
+                                log::info!("movie ended after frame {}", dec.next);
+                            }
+                            dec.ended = true;
+                            break;
+                        }
                     }
-                },
+                }
             };
             if f.index <= target {
-                self.shown = Some(f);
+                if let Some(old) = self.shown.replace(f) {
+                    self.recycle(old);
+                }
             } else {
                 self.pending = Some(f);
                 break;
@@ -217,11 +240,33 @@ impl VideoPlayer {
     }
 
     fn restart(&mut self, k: u64) {
+        if let Some(old) = self.pending.take() {
+            self.recycle(old);
+        }
         self.decoder = None;
-        self.pending = None;
-        let seek = seek_secs(k, self.info.fps);
-        log::debug!("movie: decoding from frame {k} ({seek:.3} s)");
-        match Decoder::spawn(self, k, &decode_args(seek, self.scale)) {
+        let mut file = match File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("movie {}: {e}; playing without it", self.path.display());
+                self.failed = true;
+                return;
+            }
+        };
+        let (start_offset, first, ffmpeg_seek) =
+            plan_seek(&self.seek_table, k, self.info.fps, |off| {
+                valid_gop_chunk(&mut file, off)
+            });
+        log::debug!(
+            "movie: decoding for target frame {k} from gop frame {first} (offset {start_offset}, -ss {ffmpeg_seek:.3} s)"
+        );
+        match Decoder::spawn(
+            &self.ffmpeg,
+            self.out,
+            file,
+            start_offset,
+            first,
+            &decode_args(ffmpeg_seek, self.scale),
+        ) {
             Ok(d) => self.decoder = Some(d),
             Err(e) => {
                 log::warn!("movie {}: {e}; playing without it", self.path.display());
@@ -229,6 +274,26 @@ impl VideoPlayer {
             }
         }
     }
+}
+
+/// Picks `(byte_offset, decoder_first_frame, ffmpeg_seek_secs)` for target frame `k`:
+/// uses the last valid closed GOP entry before `k` when `VIDEO_SEEKINFO` is available so FFmpeg
+/// only decodes the short intra-GOP tail without `-ss`, falling back to full-stream `-ss` otherwise.
+fn plan_seek(
+    table: &[SeekEntry],
+    k: u64,
+    fps: f64,
+    gop_valid: impl FnOnce(u64) -> bool,
+) -> (u64, u64, f64) {
+    if k == 0 {
+        return (0, 0, 0.0);
+    }
+    if let Some(entry) = seek_entry_for_frame(table, k)
+        && gop_valid(entry.byte_offset)
+    {
+        return (entry.byte_offset, entry.frame_index, 0.0);
+    }
+    (0, k, seek_secs(k, fps))
 }
 
 fn can_reuse_at_start(
@@ -246,6 +311,7 @@ fn can_reuse_at_start(
 struct Decoder {
     child: Child,
     rx: Receiver<Frame>,
+    recycle_tx: SyncSender<Vec<u8>>,
     /// Frame index this decoder was spawned to start from.
     first: u64,
     /// Index of the next frame expected from the queue.
@@ -255,12 +321,15 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn spawn(p: &VideoPlayer, first: u64, args: &[String]) -> Result<Self, Error> {
-        let file = File::open(&p.path).map_err(|e| Error::File {
-            path: p.path.clone(),
-            source: e,
-        })?;
-        let mut cmd = Command::new(&p.ffmpeg);
+    fn spawn(
+        ffmpeg: &Path,
+        out: [u32; 2],
+        file: File,
+        start_offset: u64,
+        first: u64,
+        args: &[String],
+    ) -> Result<Self, Error> {
+        let mut cmd = Command::new(ffmpeg);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -272,18 +341,19 @@ impl Decoder {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn().map_err(|source| Error::Spawn {
-            path: p.ffmpeg.clone(),
+            path: ffmpeg.to_path_buf(),
             source,
         })?;
         let (tx, rx) = sync_channel(QUEUE_FRAMES);
+        let (recycle_tx, recycle_rx) = sync_channel(QUEUE_FRAMES + 2);
         let mut threads = Vec::new();
         if let Some(stdin) = child.stdin.take() {
-            threads.push(std::thread::spawn(move || feed(file, stdin)));
+            threads.push(std::thread::spawn(move || feed(file, start_offset, stdin)));
         }
         if let Some(stdout) = child.stdout.take() {
-            let [w, h] = p.out;
+            let [w, h] = out;
             threads.push(std::thread::spawn(move || {
-                read_frames(stdout, tx, first, w, h)
+                read_frames(stdout, tx, Some(recycle_rx), first, w, h)
             }));
         }
         if let Some(stderr) = child.stderr.take() {
@@ -296,6 +366,7 @@ impl Decoder {
         Ok(Self {
             child,
             rx,
+            recycle_tx,
             first,
             next: first,
             ended: false,
@@ -322,9 +393,13 @@ impl Drop for Decoder {
     }
 }
 
-/// Writer thread: every USM picture into ffmpeg; closing stdin at the end lets it flush the last frames.
-fn feed(file: File, mut stdin: impl Write) {
-    let mut usm = ChunkReader::new(BufReader::with_capacity(1 << 20, file));
+/// Writer thread: USM video pictures from `start_offset` into ffmpeg; closing stdin flushes the end.
+fn feed(mut reader: impl Read + Seek, start_offset: u64, mut stdin: impl Write) {
+    if let Err(e) = reader.seek(SeekFrom::Start(start_offset)) {
+        log::warn!("movie seek to {start_offset}: {e}");
+        return;
+    }
+    let mut usm = ChunkReader::new(BufReader::with_capacity(1 << 20, reader));
     loop {
         match usm.next_picture() {
             Ok(Some(c)) => {
@@ -341,10 +416,23 @@ fn feed(file: File, mut stdin: impl Write) {
     }
 }
 
-/// Reader thread: fixed-size raw frames from ffmpeg into the queue, numbered from `first`.
-fn read_frames(mut stdout: impl Read, tx: SyncSender<Frame>, first: u64, width: u32, height: u32) {
+/// Reader thread: fixed-size raw frames from ffmpeg into the queue, numbered from `first`,
+/// reusing recycled `Vec<u8>` buffers when available to avoid per-frame allocations.
+fn read_frames(
+    mut stdout: impl Read,
+    tx: SyncSender<Frame>,
+    recycle: Option<Receiver<Vec<u8>>>,
+    first: u64,
+    width: u32,
+    height: u32,
+) {
+    let want_len = yuv420_len(width, height);
     for index in first.. {
-        let mut yuv = vec![0; yuv420_len(width, height)];
+        let mut yuv = recycle
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+            .filter(|buf| buf.len() == want_len)
+            .unwrap_or_else(|| vec![0; want_len]);
         if stdout.read_exact(&mut yuv).is_err() {
             return;
         }
@@ -382,12 +470,18 @@ mod tests {
     }
 
     #[test]
-    fn reader_numbers_frames_and_stops_at_eof() {
+    fn reader_numbers_frames_and_reuses_recycled_buffers() {
         let (tx, rx) = sync_channel(8);
+        let (rtx, rrx) = sync_channel(4);
+        let mut recycled = vec![99u8; yuv420_len(2, 2)];
+        let ptr_before = recycled.as_ptr();
+        rtx.send(std::mem::take(&mut recycled)).unwrap();
         let data = vec![7u8; yuv420_len(2, 2) * 2 + 3];
-        read_frames(data.as_slice(), tx, 5, 2, 2);
-        let got: Vec<u64> = rx.iter().map(|f| f.index).collect();
-        assert_eq!(got, [5, 6]);
+        read_frames(data.as_slice(), tx, Some(rrx), 5, 2, 2);
+        let got: Vec<Frame> = rx.iter().collect();
+        assert_eq!(got.iter().map(|f| f.index).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(got[0].yuv.as_ptr(), ptr_before);
+        assert_eq!(MAX_DECODE_SIZE, 720);
     }
 
     #[test]
@@ -404,5 +498,51 @@ mod tests {
         assert!(!can_reuse_at_start(false, None, Some((12, 12, false))));
         assert!(!can_reuse_at_start(false, None, Some((960, 960, false))));
         assert!(!can_reuse_at_start(false, None, None));
+    }
+
+    #[test]
+    fn seek_plan_prefers_valid_gop_and_falls_back_cleanly() {
+        let table = [
+            SeekEntry {
+                byte_offset: 100,
+                frame_index: 0,
+            },
+            SeekEntry {
+                byte_offset: 5000,
+                frame_index: 130,
+            },
+            SeekEntry {
+                byte_offset: 9000,
+                frame_index: 143,
+            },
+        ];
+        // Frame 0 starts directly at offset 0 without seeking.
+        assert_eq!(plan_seek(&table, 0, 60.0, |_| unreachable!()), (0, 0, 0.0));
+        // Target 135 jumps straight to GOP at frame 130 (offset 5000) with no ffmpeg -ss.
+        assert_eq!(
+            plan_seek(&table, 135, 60.0, |off| off == 5000),
+            (5000, 130, 0.0)
+        );
+        // Invalid GOP offset or empty table falls back cleanly to full-stream -ss.
+        let fallback_seek = seek_secs(135, 60.0);
+        assert_eq!(
+            plan_seek(&table, 135, 60.0, |_| false),
+            (0, 135, fallback_seek)
+        );
+        assert_eq!(plan_seek(&[], 135, 60.0, |_| true), (0, 135, fallback_seek));
+    }
+
+    #[test]
+    fn feed_starts_streaming_from_gop_byte_offset() {
+        use crate::usm::tests::{SEQ_1080, chunk};
+        let p0 = chunk(b"@SFV", 0, 0, &SEQ_1080, 0);
+        let p1 = chunk(b"@SFV", 0, 600, b"after-gop", 0);
+        let off = p0.len() as u64;
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&p0);
+        stream.extend_from_slice(&p1);
+        let mut piped = Vec::new();
+        feed(std::io::Cursor::new(&stream), off, &mut piped);
+        assert_eq!(piped, b"after-gop");
     }
 }

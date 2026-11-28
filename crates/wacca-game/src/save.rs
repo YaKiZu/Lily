@@ -62,6 +62,14 @@ pub const BG_BRIGHTNESS_MIN: u8 = 0;
 pub const BG_BRIGHTNESS_MAX: u8 = 100;
 pub const BG_BRIGHTNESS_STEP: u8 = 10;
 pub const BG_BRIGHTNESS_DEFAULT: u8 = 100;
+/// Supported internal render scale bounds and step (percent of swapchain dimensions, `50..=100` in 5% steps).
+pub const RENDER_SCALE_MIN: u8 = 50;
+pub const RENDER_SCALE_MAX: u8 = 100;
+pub const RENDER_SCALE_STEP: u8 = 5;
+pub const RENDER_SCALE_DEFAULT: u8 = 100;
+/// Supported playfield MSAA sample counts (`1` = OFF, `2` = 2X, `4` = 4X).
+pub const MSAA_SAMPLES: [u8; 3] = [1, 2, 4];
+pub const MSAA_SAMPLES_DEFAULT: u8 = 4;
 pub const DEFAULT_PLAYER_NAME: &str = "PLAYER";
 pub const MAX_PLAYER_NAME_LEN: usize = 16;
 
@@ -91,6 +99,15 @@ pub enum DisplayMode {
     Windowed,
 }
 
+/// 3D hit-effect particle density preset (`high` = full arcade bursts, `low` = iGPU-friendly).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EffectsQuality {
+    #[default]
+    High,
+    Low,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -103,6 +120,14 @@ fn default_bg_brightness() -> u8 {
     BG_BRIGHTNESS_DEFAULT
 }
 
+fn default_render_scale() -> u8 {
+    RENDER_SCALE_DEFAULT
+}
+
+fn default_msaa_samples() -> u8 {
+    MSAA_SAMPLES_DEFAULT
+}
+
 /// Clamps and rounds `percent` to the nearest 10% step in `0..=100`.
 pub fn clamp_bg_brightness(percent: u8) -> u8 {
     let rounded = (u16::from(percent) + 5) / 10 * 10;
@@ -112,6 +137,43 @@ pub fn clamp_bg_brightness(percent: u8) -> u8 {
 /// Video and playfield background brightness multiplier `0.0..=1.0` for `percent`.
 pub fn bg_brightness_factor(percent: u8) -> f32 {
     f32::from(clamp_bg_brightness(percent)) / 100.0
+}
+
+/// Clamps and rounds `percent` to the nearest 5% step in `50..=100`.
+pub fn clamp_render_scale(percent: u8) -> u8 {
+    let step = u16::from(RENDER_SCALE_STEP);
+    let rounded = (u16::from(percent) + step / 2) / step * step;
+    rounded.clamp(u16::from(RENDER_SCALE_MIN), u16::from(RENDER_SCALE_MAX)) as u8
+}
+
+/// Internal render dimensions `[w, h]` for `physical` swapchain size and `scale_percent`.
+pub fn scaled_render_size(physical: [u32; 2], scale_percent: u8) -> [u32; 2] {
+    let w = physical[0].max(1);
+    let h = physical[1].max(1);
+    let scale = clamp_render_scale(scale_percent);
+    if scale >= 100 {
+        return [w, h];
+    }
+    let s = u64::from(scale);
+    let rw = ((u64::from(w) * s + 50) / 100).max(1) as u32;
+    let rh = ((u64::from(h) * s + 50) / 100).max(1) as u32;
+    // Align scaled dimensions to 8 px so offscreen colour/depth targets avoid Intel DX12 odd-size bugs.
+    let align8 = |v: u32, max: u32| -> u32 {
+        if max < 8 {
+            return v.max(1).min(max);
+        }
+        (((v + 4) / 8) * 8).clamp(8, max)
+    };
+    [align8(rw, w), align8(rh, h)]
+}
+
+/// Clamps `samples` to a supported [`MSAA_SAMPLES`] preset (`1` = OFF, `2` = 2X, `4` = 4X).
+pub fn clamp_msaa_samples(samples: u8) -> u8 {
+    match samples {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        _ => 4,
+    }
 }
 
 /// Play options. Minimal for now; unknown keys survive in `extra`.
@@ -162,6 +224,15 @@ pub struct Settings {
     /// Vertical sync (`ON` / `OFF`, default `ON`).
     #[serde(default = "default_true")]
     pub vsync: bool,
+    /// Internal rendering scale in percent (`50`, `67`, `75`, or `100`, default `100`).
+    #[serde(default = "default_render_scale")]
+    pub render_scale: u8,
+    /// Playfield MSAA sample count (`1` = OFF, `2` = 2X, `4` = 4X, default `4`).
+    #[serde(default = "default_msaa_samples")]
+    pub msaa_samples: u8,
+    /// Playfield 3D hit-effect density (`high` = full bursts, `low` = reduced overdraw).
+    #[serde(default)]
+    pub effects_quality: EffectsQuality,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -188,6 +259,9 @@ impl Default for Settings {
             display_mode: DisplayMode::Borderless,
             resolution: None,
             vsync: true,
+            render_scale: RENDER_SCALE_DEFAULT,
+            msaa_samples: MSAA_SAMPLES_DEFAULT,
+            effects_quality: EffectsQuality::High,
             extra: Map::new(),
         }
     }
@@ -780,6 +854,61 @@ mod tests {
         assert_eq!(reloaded.settings.player_name, "PLAYER");
         assert!(reloaded.settings.player_name_configured);
         assert!(reloaded.settings.has_configured_player_name());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn render_scale_and_msaa_defaults_backwards_compat_and_scaling() {
+        let dir = temp_dir("render-scale-msaa");
+
+        // Legacy save without renderScale / msaaSamples gets exact lossless defaults.
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, br#"{"settings":{"vsync":false}}"#).unwrap();
+        let legacy = load(&legacy_path).unwrap();
+        assert_eq!(legacy.settings.render_scale, 100);
+        assert_eq!(legacy.settings.msaa_samples, 4);
+        assert!(!legacy.settings.vsync);
+
+        // Persisted custom settings round-trip cleanly.
+        let mut custom = SaveData::default();
+        custom.settings.render_scale = 65;
+        custom.settings.msaa_samples = 2;
+        custom.settings.effects_quality = EffectsQuality::Low;
+        let custom_path = dir.join("custom.json");
+        save(&custom_path, &custom).unwrap();
+        let reloaded = load(&custom_path).unwrap();
+        assert_eq!(reloaded.settings.render_scale, 65);
+        assert_eq!(reloaded.settings.msaa_samples, 2);
+        assert_eq!(reloaded.settings.effects_quality, EffectsQuality::Low);
+        assert_eq!(legacy.settings.effects_quality, EffectsQuality::High);
+
+        // Helpers round to the nearest 5% step in 50..=100 and scale Surface Pro 7 (2736x1824) cleanly.
+        assert_eq!(clamp_render_scale(10), 50);
+        assert_eq!(clamp_render_scale(50), 50);
+        assert_eq!(clamp_render_scale(52), 50);
+        assert_eq!(clamp_render_scale(53), 55);
+        assert_eq!(clamp_render_scale(67), 65);
+        assert_eq!(clamp_render_scale(68), 70);
+        assert_eq!(clamp_render_scale(71), 70);
+        assert_eq!(clamp_render_scale(73), 75);
+        assert_eq!(clamp_render_scale(95), 95);
+        assert_eq!(clamp_render_scale(100), 100);
+        assert_eq!(clamp_render_scale(120), 100);
+        assert_eq!(scaled_render_size([2736, 1824], 100), [2736, 1824]);
+        assert_eq!(scaled_render_size([2736, 1824], 95), [2600, 1736]);
+        assert_eq!(scaled_render_size([2736, 1824], 80), [2192, 1456]);
+        assert_eq!(scaled_render_size([2736, 1824], 75), [2056, 1368]);
+        assert_eq!(scaled_render_size([2736, 1824], 67), [1776, 1184]);
+        assert_eq!(scaled_render_size([2736, 1824], 65), [1776, 1184]);
+        assert_eq!(scaled_render_size([2736, 1824], 50), [1368, 912]);
+        assert_eq!(scaled_render_size([0, 0], 50), [1, 1]);
+
+        assert_eq!(clamp_msaa_samples(0), 1);
+        assert_eq!(clamp_msaa_samples(1), 1);
+        assert_eq!(clamp_msaa_samples(2), 2);
+        assert_eq!(clamp_msaa_samples(4), 4);
+        assert_eq!(clamp_msaa_samples(8), 4);
 
         fs::remove_dir_all(dir).unwrap();
     }

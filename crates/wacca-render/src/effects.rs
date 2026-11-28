@@ -37,12 +37,17 @@ pub struct Effects {
     lib: Option<Arc<EffectLibrary>>,
     world: ParticleWorld,
     fallback: Fallback,
+    /// Reduces burst multiplicity and particle cap when `true` (for iGPUs / dense Inferno charts).
+    low_quality: bool,
     /// Sensors pressed now (bit per lane).
     touched: u64,
     /// Arcs `(start lane, width)` of the holds being held.
     holds: Vec<(f32, f32)>,
     /// Seconds each lane's rim highlight still shows.
     rim: [f32; LANES as usize],
+    /// Reusable scratch sets for [`Effects::update`].
+    wanted_scratch: HashSet<u64>,
+    gone_scratch: Vec<u64>,
 }
 
 /// The rim over a touched sensor (2D HUD, not a particle effect): white, grey and a thin white
@@ -68,6 +73,7 @@ impl PartialEq for Effects {
         same_lib
             && self.world == other.world
             && self.fallback == other.fallback
+            && self.low_quality == other.low_quality
             && self.touched == other.touched
             && self.holds == other.holds
             && self.rim == other.rim
@@ -80,18 +86,33 @@ impl Default for Effects {
             lib: None,
             world: ParticleWorld::default(),
             fallback: Fallback::default(),
+            low_quality: false,
             touched: 0,
             holds: Vec::new(),
             rim: [0.0; LANES as usize],
+            wanted_scratch: HashSet::new(),
+            gone_scratch: Vec::new(),
         }
     }
 }
 
 impl Effects {
+    /// Toggles low-density hit effects (keeps hit feedback, key beams and hold glows while curbing
+    /// burst overdraw on wide notes and dense streams).
+    pub fn set_low_quality(&mut self, low: bool) {
+        self.low_quality = low;
+        self.world
+            .set_max_particles(low.then_some(crate::particles::LOW_QUALITY_MAX_PARTICLES));
+    }
+
     /// Uses the game's effects from `lib` (`None`: the 2D fallback).
     pub fn set_library(&mut self, lib: Option<Arc<EffectLibrary>>) {
         self.lib = lib;
         self.world = ParticleWorld::default();
+        self.world.set_max_particles(
+            self.low_quality
+                .then_some(crate::particles::LOW_QUALITY_MAX_PARTICLES),
+        );
     }
 
     /// Whether the game's effects are used.
@@ -145,10 +166,28 @@ impl Effects {
             JudgeSprite::Good => [&t.good, &None],
             JudgeSprite::Miss => [&t.miss, &None],
         };
-        for sys in names.into_iter().flatten().filter_map(|n| lib.system(n)) {
-            for i in 0..width.max(1) {
-                let l = (lane + i) % LANES;
-                self.world.spawn(sys, Placement::hit(f32::from(l)), None);
+        if self.low_quality {
+            // Keep primary hit flash centered/sampled (at most 3 lanes) and skip secondary trails.
+            if let Some(sys) = names[0].as_deref().and_then(|n| lib.system(n)) {
+                let w = width.max(1);
+                let offsets: &[u8] = if w <= 2 {
+                    &[0]
+                } else if w <= 4 {
+                    &[0, w - 1]
+                } else {
+                    &[0, w / 2, w - 1]
+                };
+                for &i in offsets {
+                    let l = (lane + i) % LANES;
+                    self.world.spawn(sys, Placement::hit(f32::from(l)), None);
+                }
+            }
+        } else {
+            for sys in names.into_iter().flatten().filter_map(|n| lib.system(n)) {
+                for i in 0..width.max(1) {
+                    let l = (lane + i) % LANES;
+                    self.world.spawn(sys, Placement::hit(f32::from(l)), None);
+                }
             }
         }
         // R notes (SNoteEffectTable ON): one screen-centre system behind the lanes per hit.
@@ -185,11 +224,11 @@ impl Effects {
                 (*r - dt.max(0.0)).max(0.0)
             };
         }
-        let mut wanted: HashSet<u64> = HashSet::new();
+        self.wanted_scratch.clear();
         if let Some(beam) = lib.system(KEY_BEAM) {
             for lane in (0..LANES).filter(|&l| self.rim[usize::from(l)] > 0.0) {
                 let key = KEY_BEAM_KEY + u64::from(lane);
-                wanted.insert(key);
+                self.wanted_scratch.insert(key);
                 if !self.world.has(key) {
                     let place = Placement {
                         lane: f32::from(lane),
@@ -206,7 +245,7 @@ impl Effects {
             for (h, &(start, width)) in self.holds.iter().enumerate() {
                 for j in 0..width.round().max(1.0) as u64 {
                     let key = HOLD_KEY + ((h as u64) << 8) + j;
-                    wanted.insert(key);
+                    self.wanted_scratch.insert(key);
                     let place = Placement::hit(start + j as f32);
                     if self.world.has(key) {
                         self.world.place(key, place);
@@ -216,8 +255,14 @@ impl Effects {
                 }
             }
         }
-        let gone: Vec<u64> = self.world.keys().filter(|k| !wanted.contains(k)).collect();
-        for key in gone {
+        self.gone_scratch.clear();
+        self.gone_scratch.extend(
+            self.world
+                .keys()
+                .filter(|k| !self.wanted_scratch.contains(k)),
+        );
+        for i in 0..self.gone_scratch.len() {
+            let key = self.gone_scratch[i];
             // Key beams go out at once; hold glows let their particles finish.
             self.world.stop(key, key < HOLD_KEY);
         }
@@ -833,5 +878,19 @@ mod tests {
         assert_eq!(hold_arc_at(&nodes, 0.0), Some((58.0, 4.0)));
         assert_eq!(hold_arc_at(&nodes, 3.0), Some((62.0, 4.0)));
         assert_eq!(hold_arc_at(&[], 1.0), None);
+    }
+
+    #[test]
+    fn low_quality_subsamples_wide_notes_and_bounds_particles() {
+        let mut fx = Effects::default();
+        fx.set_library(Some(library()));
+        fx.set_low_quality(true);
+        fx.hit_note(10, 12, JudgeSprite::Marvelous, Bonus::R);
+        fx.update(0.01);
+        // Width-12 note spawns at 3 sampled lanes + 1 R-note centre system (vs 12 + 1 in High).
+        let (mut v, mut behind, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        fx.build(&mut v, &mut behind, &mut runs);
+        assert_eq!(behind.iter().map(|r| r.2 - r.1).sum::<u32>(), 6);
+        assert_eq!(runs.iter().map(|r| r.2 - r.1).sum::<u32>(), 3 * 6);
     }
 }

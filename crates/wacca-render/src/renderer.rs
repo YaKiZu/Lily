@@ -16,14 +16,24 @@ use crate::stage_gpu::StageLayer;
 use crate::style::VIEW_EXTENT;
 use crate::video::VideoLayer;
 
-const SAMPLE_COUNT: u32 = 4;
+pub const DEFAULT_SAMPLES: u32 = 4;
 const MIN_BUFFER_BYTES: u64 = 64 * 1024;
+
+/// Clamps `samples` to a valid MSAA sample count supported by the renderer (`1`, `2`, or `4`).
+pub fn normalize_samples(samples: u32) -> u32 {
+    match samples {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        _ => 4,
+    }
+}
 
 #[derive(Debug)]
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     format: wgpu::TextureFormat,
+    samples: u32,
     pipeline: wgpu::RenderPipeline,
     atlas: wgpu::Texture,
     atlas_group: wgpu::BindGroup,
@@ -37,6 +47,8 @@ pub struct Renderer {
     msaa: Option<(wgpu::TextureView, [u32; 2])>,
     /// Background movie, drawn under the playfield.
     video: VideoLayer,
+    /// Whether `video_display` needs re-encoding into `bg.display` (new frame/brightness/stale).
+    video_display_dirty: bool,
     /// 3D notes (off until meshes and their textures load).
     notes: NoteLayer,
     /// Guide lanes, hold ribbons, chevrons; the HDR pass and its composition.
@@ -49,6 +61,16 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        Self::new_with_samples(device, queue, format, DEFAULT_SAMPLES)
+    }
+
+    pub fn new_with_samples(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        samples: u32,
+    ) -> Self {
+        let samples = normalize_samples(samples);
         let module = device.create_shader_module(wgpu::include_wgsl!("playfield.wgsl"));
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("playfield atlas"),
@@ -104,7 +126,7 @@ impl Renderer {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState {
-                count: SAMPLE_COUNT,
+                count: samples,
                 ..Default::default()
             },
             fragment: Some(wgpu::FragmentState {
@@ -159,6 +181,7 @@ impl Renderer {
             device: device.clone(),
             queue: queue.clone(),
             format,
+            samples,
             pipeline,
             atlas,
             atlas_group,
@@ -167,15 +190,21 @@ impl Renderer {
             text_font: None,
             vertices: vertex_buffer(device, MIN_BUFFER_BYTES),
             msaa: None,
-            video: VideoLayer::new(device, SAMPLE_COUNT),
-            notes: NoteLayer::new(device, SAMPLE_COUNT),
-            stage: StageLayer::new(device, queue, format, SAMPLE_COUNT),
-            fx: FxLayer::new(device, SAMPLE_COUNT),
-            bg: BgLayer::new(device, SAMPLE_COUNT),
+            video: VideoLayer::new(device, samples),
+            video_display_dirty: false,
+            notes: NoteLayer::new(device, samples),
+            stage: StageLayer::new(device, queue, format, samples),
+            fx: FxLayer::new(device, samples),
+            bg: BgLayer::new(device, samples),
         };
         // The white block alone: flat colours work without any sprites.
         me.upload(sprites::pack(Vec::new()).1);
         me
+    }
+
+    /// Configured playfield MSAA sample count (`1`, `2`, or `4`).
+    pub fn samples(&self) -> u32 {
+        self.samples
     }
 
     /// Load the playfield sprites from `ui_dir` (the `data/ui` export). Missing textures are
@@ -255,12 +284,21 @@ impl Renderer {
             self.bg.render(&self.device, &self.queue, encoder, frame);
         }
         self.bg.render_display(encoder);
+        self.video_display_dirty = true;
     }
 
     /// Renders the last uploaded movie frame (see [`Renderer::set_video_frame`]) with the active
     /// background brightness directly into [`Renderer::background_display`], for live BGA preview.
-    pub fn render_video_display(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
-        self.video.render_display(encoder, self.bg.display())
+    /// Skips re-encoding the quad when neither the video frame nor the brightness changed.
+    pub fn render_video_display(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        if !self.video_display_dirty {
+            return self.video.has_frame();
+        }
+        let drawn = self.video.render_display(encoder, self.bg.display());
+        if drawn {
+            self.video_display_dirty = false;
+        }
+        drawn
     }
 
     /// The texture [`Renderer::render_background_display`] writes (RGBA8 display values, square).
@@ -317,6 +355,7 @@ impl Renderer {
     /// New background-movie frame (`yuv420p` planes Y, U, V of a `size` frame); shown until replaced.
     pub fn set_video_frame(&mut self, size: [u32; 2], planes: [&[u8]; 3]) {
         self.video.upload(&self.device, &self.queue, size, planes);
+        self.video_display_dirty = true;
     }
 
     /// Show or hide the background movie (behind the playfield, filling its square viewport).
@@ -327,7 +366,9 @@ impl Renderer {
     /// Brightness multiplier (`0.0..=1.0`) applied to both the BGA video and the playfield
     /// background tunnel quad (never darkening notes, the ring, effects, or HUD).
     pub fn set_background_brightness(&mut self, brightness: f32) {
-        self.video.set_brightness(&self.queue, brightness);
+        if self.video.set_brightness(&self.queue, brightness) {
+            self.video_display_dirty = true;
+        }
         self.bg.set_brightness(&self.queue, brightness);
     }
 
@@ -360,9 +401,27 @@ impl Renderer {
         }
         let vp = playfield_viewport(target_size[0] as f32, target_size[1] as f32);
         let staged = self.video.shown() || !notes.is_empty() || !stage.is_empty();
+        if !staged && scene.is_empty() {
+            // Menu screens have no playfield content: clear the target directly in 1x.
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("playfield clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            return;
+        }
         if staged {
             self.notes.prepare(&self.device, &self.queue, notes);
-            self.stage.prepare(&self.device, &self.queue, stage, vp);
+            self.stage
+                .prepare(&self.device, &self.queue, stage, vp, target_size);
             self.fx.prepare(&self.device, &self.queue, stage);
             let background = stage.show_background && !self.video.shown();
             if background && self.bg.brightness() > 0.0 {
@@ -383,45 +442,56 @@ impl Renderer {
             self.fx.draw_translucent(&mut pass);
         }
         let bytes: &[u8] = bytemuck::cast_slice(scene);
-        if bytes.len() as u64 > self.vertices.size() {
-            let size = (bytes.len() as u64).next_power_of_two();
-            log::debug!("growing vertex buffer to {size} bytes");
-            self.vertices = vertex_buffer(&self.device, size);
-        }
-        self.queue.write_buffer(&self.vertices, 0, bytes);
-
-        let msaa = match &self.msaa {
-            Some((view, size)) if *size == target_size => view,
-            _ => {
-                &self
-                    .msaa
-                    .insert((
-                        msaa_view(&self.device, self.format, target_size),
-                        target_size,
-                    ))
-                    .0
+        if !scene.is_empty() {
+            if bytes.len() as u64 > self.vertices.size() {
+                let size = (bytes.len() as u64).next_power_of_two();
+                log::debug!("growing vertex buffer to {size} bytes");
+                self.vertices = vertex_buffer(&self.device, size);
             }
+            self.queue.write_buffer(&self.vertices, 0, bytes);
+        }
+
+        let (view, resolve_target, store) = if self.samples <= 1 {
+            (target, None, wgpu::StoreOp::Store)
+        } else {
+            let msaa = match &self.msaa {
+                Some((view, size)) if *size == target_size => view,
+                _ => {
+                    &self
+                        .msaa
+                        .insert((
+                            msaa_view(&self.device, self.format, target_size, self.samples),
+                            target_size,
+                        ))
+                        .0
+                }
+            };
+            (msaa, Some(target), wgpu::StoreOp::Discard)
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("playfield"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: msaa,
+                view,
                 depth_slice: None,
-                resolve_target: Some(target),
+                resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Discard,
+                    store,
                 },
             })],
             ..Default::default()
         });
         pass.set_viewport(vp.x, vp.y, vp.w, vp.h, 0.0, 1.0);
         if staged {
+            let [dx, dy, dw, dh] = crate::stage_gpu::disc_bounds(vp, target_size);
+            pass.set_scissor_rect(dx, dy, dw, dh);
             self.stage.compose(&mut pass);
         }
         if scene.is_empty() {
             return;
         }
+        let [vx, vy, vw, vh] = crate::stage_gpu::viewport_bounds(vp, target_size);
+        pass.set_scissor_rect(vx, vy, vw, vh);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.atlas_group, &[]);
         pass.set_vertex_buffer(0, self.vertices.slice(..bytes.len() as u64));
@@ -442,6 +512,7 @@ fn msaa_view(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     [width, height]: [u32; 2],
+    samples: u32,
 ) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
@@ -452,11 +523,27 @@ fn msaa_view(
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: SAMPLE_COUNT,
+            sample_count: samples,
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         })
         .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_samples_clamps_to_supported_counts() {
+        assert_eq!(DEFAULT_SAMPLES, 4);
+        assert_eq!(normalize_samples(0), 1);
+        assert_eq!(normalize_samples(1), 1);
+        assert_eq!(normalize_samples(2), 2);
+        assert_eq!(normalize_samples(3), 2);
+        assert_eq!(normalize_samples(4), 4);
+        assert_eq!(normalize_samples(8), 4);
+    }
 }

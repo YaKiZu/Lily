@@ -17,6 +17,10 @@ pub enum UiMaterial {
     CharaGlow,
     /// `uM_CMcircle001`, the mode select's swirling art ring (`circle_swirl.wgsl`).
     CircleSwirl,
+    /// `uM_RTselect000`, the song select category tab's bicolour mask (`select_tab.wgsl`).
+    SelectTab,
+    /// `uM_CM_active01`, the additive active-frame halo pulse (`active_glow.wgsl`).
+    ActiveGlow,
 }
 
 /// Colour blending of a material's output.
@@ -29,10 +33,12 @@ pub enum Blend {
 }
 
 impl UiMaterial {
-    pub const ALL: [UiMaterial; 3] = [
+    pub const ALL: [UiMaterial; 5] = [
         UiMaterial::TitleGlitch,
         UiMaterial::CharaGlow,
         UiMaterial::CircleSwirl,
+        UiMaterial::SelectTab,
+        UiMaterial::ActiveGlow,
     ];
 
     pub(super) fn source(self) -> String {
@@ -40,14 +46,18 @@ impl UiMaterial {
             UiMaterial::TitleGlitch => include_str!("title_glitch.wgsl"),
             UiMaterial::CharaGlow => include_str!("chara_glow.wgsl"),
             UiMaterial::CircleSwirl => include_str!("circle_swirl.wgsl"),
+            UiMaterial::SelectTab => include_str!("select_tab.wgsl"),
+            UiMaterial::ActiveGlow => include_str!("active_glow.wgsl"),
         };
         format!("{}\n{body}", include_str!("material_common.wgsl"))
     }
 
     pub fn blend(self) -> Blend {
         match self {
-            UiMaterial::TitleGlitch | UiMaterial::CircleSwirl => Blend::Translucent,
-            UiMaterial::CharaGlow => Blend::Additive,
+            UiMaterial::TitleGlitch | UiMaterial::CircleSwirl | UiMaterial::SelectTab => {
+                Blend::Translucent
+            }
+            UiMaterial::CharaGlow | UiMaterial::ActiveGlow => Blend::Additive,
         }
     }
 

@@ -99,27 +99,36 @@ fn note_tap(uv: vec2<f32>, w: f32, m: Material, sync: f32) -> vec4<f32> {
     // Outer half (u > 0.5) samples shifted by +o, inner half by -o: the bands split apart.
     let side = smooth01((2.0 * uv.x - EDGE_MIN) / (EDGE_MAX - EDGE_MIN));
     let mask = mix(
-        textureSample(note_mask, clamp_samp, uv + o).x,
-        textureSample(note_mask, clamp_samp, uv - o).x,
+        textureSampleLevel(note_mask, clamp_samp, uv + o, 0.0).x,
+        textureSampleLevel(note_mask, clamp_samp, uv - o, 0.0).x,
         side,
     );
-    let body = mask * at_least(uv.y, 0.57619);
-    let ta = textureSample(note_base, clamp_samp, uv + o).rgb;
-    let tb = textureSample(note_base, clamp_samp, uv - o).rgb;
-    let col = mix(mix(ta, shade(ta, m), body), mix(tb, shade(tb, m), body), side);
-    // ChainNote: base alpha stripes darken by half.
-    let stripes = body * textureSample(note_base, clamp_samp, uv).a;
-    let chained = col * (1.0 - 0.5 * m.p0.w * stripes);
-    // BornusNote: mask texture z/w (BornusNoteFlip) in a box rescaled by the split.
-    let q = vec2<f32>((uv.x - 0.4 * h) / (1.0 - 0.8 * h), uv.y);
-    let fz = textureSample(note_mask, clamp_samp, q).zw;
-    let box2 = clamp((1.0 - 2.0 * abs(q - 0.5)) * 100000.0, vec2<f32>(0.0), vec2<f32>(1.0));
-    let flip = mix(fz.x, fz.y, m.p1.y) * box2.x * box2.y;
-    let bonus = col + flip * (1.0 - col) * m.color.rgb;
-    let rgb = mix(chained, bonus, m.p1.x);
     let lo = at_least(uv.y, 0.4);
     let opacity = mask * lo + sync * mask * (1.0 - lo);
-    return vec4<f32>(max(rgb, vec3<f32>(0.0)), opacity);
+    if opacity < CLIP {
+        discard;
+    }
+    let body = mask * at_least(uv.y, 0.57619);
+    let ta = textureSampleLevel(note_base, clamp_samp, uv + o, 0.0).rgb;
+    let tb = textureSampleLevel(note_base, clamp_samp, uv - o, 0.0).rgb;
+    let col = mix(mix(ta, shade(ta, m), body), mix(tb, shade(tb, m), body), side);
+    // ChainNote: base alpha stripes darken by half.
+    var chained = col;
+    if m.p0.w > 0.0 {
+        let stripes = body * textureSampleLevel(note_base, clamp_samp, uv, 0.0).a;
+        chained = col * (1.0 - 0.5 * m.p0.w * stripes);
+    }
+    // BornusNote: mask texture z/w (BornusNoteFlip) in a box rescaled by the split.
+    var rgb = chained;
+    if m.p1.x > 0.0 {
+        let q = vec2<f32>((uv.x - 0.4 * h) / (1.0 - 0.8 * h), uv.y);
+        let fz = textureSampleLevel(note_mask, clamp_samp, q, 0.0).zw;
+        let box2 = clamp((1.0 - 2.0 * abs(q - 0.5)) * 100000.0, vec2<f32>(0.0), vec2<f32>(1.0));
+        let flip = mix(fz.x, fz.y, m.p1.y) * box2.x * box2.y;
+        let bonus = col + flip * (1.0 - col) * m.color.rgb;
+        rgb = mix(chained, bonus, m.p1.x);
+    }
+    return vec4<f32>(max(rgb, vec3<f32>(0.0)), 1.0);
 }
 
 // vMX_2_BarLine_000: a thin line across the band (u = 0.5) that widens to the full band with
@@ -137,11 +146,11 @@ fn hold_end_cap(uv: vec2<f32>) -> vec3<f32> {
     let f = fract(HOLD_COLOR_NUMBER);
     let tile = HOLD_COLOR_NUMBER - f;
     let at = vec2<f32>(uv.x + 0.05, 0.01 * uv.y);
-    let a = textureSample(hold_grd, strip_samp, (at + vec2<f32>(tile % U_TILING, floor(tile / U_TILING))) * vec2<f32>(1.0 / U_TILING, 1.0)).rgb;
+    let a = textureSampleLevel(hold_grd, strip_samp, (at + vec2<f32>(tile % U_TILING, floor(tile / U_TILING))) * vec2<f32>(1.0 / U_TILING, 1.0), 0.0).rgb;
     let next = tile + 1.0;
-    let b = textureSample(hold_grd, strip_samp, (at + vec2<f32>(next % U_TILING, floor(next / U_TILING))) * vec2<f32>(1.0 / U_TILING, 1.0)).rgb;
+    let b = textureSampleLevel(hold_grd, strip_samp, (at + vec2<f32>(next % U_TILING, floor(next / U_TILING))) * vec2<f32>(1.0 / U_TILING, 1.0), 0.0).rgb;
     let c = mix(a, b, f);
-    let k = textureSample(hold_end, wrap_samp, uv).g;
+    let k = textureSampleLevel(hold_end, wrap_samp, uv, 0.0).g;
     return max(c * (k * k - 0.5 * k + 0.5), vec3<f32>(0.0));
 }
 
@@ -149,7 +158,7 @@ fn hold_end_cap(uv: vec2<f32>) -> vec3<f32> {
 // emissive = t.rgb · (t.b · (1, 3, 3)) + SelectionColor (0); t = vT_SyncNote00_00_m at UV0 (u across
 // the band: white rims, cyan, dark blue middle).
 fn sync_line(uv: vec2<f32>) -> vec3<f32> {
-    let t = textureSample(sync_tex, clamp_samp, uv).rgb;
+    let t = textureSampleLevel(sync_tex, clamp_samp, uv, 0.0).rgb;
     return max(t * (t.z * vec3<f32>(1.0, 3.0, 3.0)), vec3<f32>(0.0));
 }
 
@@ -164,22 +173,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let m = materials[in.material & 255u];
     let sync = select(0.0, 1.0, (in.material & SYNC_BIT) != 0u);
     let kind = m.p1.z;
-    // All evaluated (texture sampling needs uniform control flow), then picked.
-    let tap = note_tap(in.uv, in.w, m, sync);
-    let cap = vec4<f32>(hold_end_cap(in.uv), 1.0);
-    let line = vec4<f32>(sync_line(in.uv), 1.0);
-    var c = tap;
     if kind > 3.5 {
-        c = line;
-    } else if kind > 1.5 {
-        c = cap;
-    } else if kind > 0.5 {
-        c = bar_line(in.uv, in.w, m);
+        return vec4<f32>(output(sync_line(in.uv)), 1.0);
     }
-    if c.a < CLIP {
-        discard;
+    if kind > 1.5 {
+        return vec4<f32>(output(hold_end_cap(in.uv)), 1.0);
     }
-    return vec4<f32>(output(c.rgb), 1.0);
+    if kind > 0.5 {
+        let c = bar_line(in.uv, in.w, m);
+        if c.a < CLIP {
+            discard;
+        }
+        return vec4<f32>(output(c.rgb), 1.0);
+    }
+    let tap = note_tap(in.uv, in.w, m, sync);
+    return vec4<f32>(output(tap.rgb), 1.0);
 }
 
 // vMX_2_NoteAura_000 (BLEND_Additive): emissive NewNoteColor·t, opacity sat(t), t = SNote.r;
@@ -189,6 +197,9 @@ fn fs_aura(in: VsOut) -> @location(0) vec4<f32> {
     let m = materials[in.material & 255u];
     // vMX_2_NoteAura (KING frame 10405 eid 3835): colour × texture red, opacity sat(red),
     // blended SrcAlpha / InvSrcAlpha.
-    let t = textureSample(snote, wrap_samp, in.uv).r;
+    let t = textureSampleLevel(snote, wrap_samp, in.uv, 0.0).r;
+    if t <= 0.002 {
+        discard;
+    }
     return vec4<f32>(output(m.color.rgb * t), clamp(t, 0.0, 1.0));
 }

@@ -323,8 +323,9 @@ pub fn bake_digit(font: &impl ab_glyph::Font, d: u8) -> Option<Image> {
 /// Rim texts are rasterised at this font size (px).
 pub const TEXT_PX: f32 = 64.0;
 
-/// `text` in `font` as a premultiplied white sprite one line box (ascent to descent) tall;
-/// `None` for empty text.
+/// `text` in `font` as a premultiplied white sprite one line box (ascent to descent) tall,
+/// with the visual ink bounds vertically centred in the sprite box so curved HUD text aligns
+/// evenly along [`crate::style::RIM_RING_RADIUS`]; `None` for empty text.
 pub fn bake_text(font: &impl ab_glyph::Font, text: &str) -> Option<Image> {
     use ab_glyph::{PxScale, ScaleFont};
     let scaled = font.as_scaled(PxScale::from(TEXT_PX));
@@ -347,24 +348,50 @@ pub fn bake_text(font: &impl ab_glyph::Font, text: &str) -> Option<Image> {
     if glyphs.is_empty() || h == 0 {
         return None;
     }
-    let mut cov = vec![0.0f32; (w * h) as usize];
+    // Render with generous vertical padding so descenders/ascenders can be measured before
+    // recentering the visible ink bounds into `0..h`.
+    let pad = h / 2;
+    let buf_h = h + 2 * pad;
+    let mut cov = vec![0.0f32; (w * buf_h) as usize];
     for g in glyphs.into_iter().filter_map(|g| scaled.outline_glyph(g)) {
         let b = g.px_bounds();
         g.draw(|gx, gy, v| {
             let (px, py) = (
                 b.min.x as i64 + i64::from(gx) + 1,
-                b.min.y as i64 + i64::from(gy),
+                b.min.y as i64 + i64::from(gy) + i64::from(pad),
             );
-            if (0..i64::from(w)).contains(&px) && (0..i64::from(h)).contains(&py) {
+            if (0..i64::from(w)).contains(&px) && (0..i64::from(buf_h)).contains(&py) {
                 let c = &mut cov[(py as u32 * w + px as u32) as usize];
                 *c = (*c + v).min(1.0);
             }
         });
     }
+    let src_y0 = centered_ink_row_origin(&cov, w, buf_h, h, pad);
     Some(Image::from_fn([w, h], |x, y| {
-        let a = (cov[(y * w + x) as usize] * 255.0).round() as u8;
+        let sy = (i64::from(src_y0) + i64::from(y)).clamp(0, i64::from(buf_h) - 1) as u32;
+        let a = (cov[(sy * w + x) as usize] * 255.0).round() as u8;
         [a; 4]
     }))
+}
+
+/// Top source row in a vertically padded coverage buffer `[w × buf_h]` so visible ink (`> 0.01`)
+/// lands vertically centred inside an `h`-row output sprite (`pad` when no ink is present).
+fn centered_ink_row_origin(cov: &[f32], w: u32, buf_h: u32, h: u32, pad: u32) -> u32 {
+    let mut min_y = None;
+    let mut max_y = 0u32;
+    for y in 0..buf_h {
+        let row = &cov[(y * w) as usize..((y + 1) * w) as usize];
+        if row.iter().any(|&v| v > 0.01) {
+            min_y.get_or_insert(y);
+            max_y = y;
+        }
+    }
+    let Some(min_y) = min_y else {
+        return pad;
+    };
+    let vis_mid = (min_y + max_y) as f32 * 0.5;
+    let out_mid = (h - 1) as f32 * 0.5;
+    (vis_mid - out_mid).round().clamp(0.0, (buf_h - h) as f32) as u32
 }
 
 /// The font at `path` (first face of a collection); `None` (logged) if missing or unreadable.
@@ -614,6 +641,33 @@ mod tests {
             assert!(img.rgba.chunks(4).any(|p| p == [255; 4]));
         }
         assert!(bake_text(&font, "").is_none());
+    }
+
+    #[test]
+    fn centered_ink_row_origin_balances_vertical_margins() {
+        let (w, h, pad) = (8u32, 64u32, 32u32);
+        let buf_h = h + 2 * pad;
+        let fill_band = |y0: u32, y1: u32| {
+            let mut cov = vec![0.0f32; (w * buf_h) as usize];
+            for y in y0..=y1 {
+                cov[(y * w + 2) as usize] = 1.0;
+            }
+            cov
+        };
+        // Low descender band in padded buffer -> shifts source window downward (`> pad`) so ink
+        // centres inside `0..h`.
+        let low = fill_band(pad + 8, pad + 63);
+        let orig = centered_ink_row_origin(&low, w, buf_h, h, pad);
+        assert_eq!(orig, pad + 4);
+        // Symmetric band stays centred at `pad`.
+        let sym = fill_band(pad + 6, pad + 57);
+        assert_eq!(centered_ink_row_origin(&sym, w, buf_h, h, pad), pad);
+        // High ascender band shifts upward (`< pad`) without underflowing `0`.
+        let high = fill_band(pad - 6, pad + 40);
+        assert!(centered_ink_row_origin(&high, w, buf_h, h, pad) < pad);
+        // Empty glyph coverage falls back cleanly to `pad`.
+        let empty = vec![0.0f32; (w * buf_h) as usize];
+        assert_eq!(centered_ink_row_origin(&empty, w, buf_h, h, pad), pad);
     }
 
     #[test]

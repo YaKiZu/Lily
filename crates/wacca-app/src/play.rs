@@ -80,6 +80,8 @@ pub struct PlayOptions {
     pub bar_lines: bool,
     /// Depth-ring guides and pressed-sensor highlight (touchscreen aid).
     pub touch_guide: bool,
+    /// Low-density 3D hit effects (subsamples wide notes & caps particles for iGPU performance).
+    pub low_effects: bool,
     /// Practice mode: song speed (1.0 = normal). The music is time-stretched with its pitch
     /// kept and the song clock runs this much faster or slower, so the chart follows.
     pub speed: f64,
@@ -230,6 +232,8 @@ impl PlayState {
             movie.prepare_start();
             Some(movie)
         });
+        let mut effects = Effects::default();
+        effects.set_low_quality(opts.low_effects);
         Ok(Self {
             session: Session::new(&chart, opts.bonus_effect),
             autoplay: opts.autoplay.then(|| Autoplay::new(&chart)),
@@ -241,7 +245,7 @@ impl PlayState {
             hits,
             hold_voices: HashMap::new(),
             contacts: Contacts::default(),
-            effects: Effects::default(),
+            effects,
             effects_at: f64::NEG_INFINITY,
             background: None,
             holding: Vec::new(),

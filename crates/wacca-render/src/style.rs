@@ -26,22 +26,26 @@ pub const HUD_EDGE_PX: f32 = 330.75;
 pub const GAUGE_RADIUS_PX: f32 = 338.4;
 pub const GAUGE_SHADE: f32 = 0.45;
 
-// Score row along the top of the band (E2, 291.8 px = 1): seven orange SHINBI digits centred
-// at 12 o'clock (x-height centre 297 px out, 90 px for the row), "SCORE" 14° left of them,
-// the difficulty and level ("NORMAL/Lv.1") 22° right, the song title 46° right.
-/// Score digits: zero-padded width, cell height (as [`COMBO_DIGIT_H`]), centre radius, pitch
+// Score row centred radially on the pink judgement ring median (`RING_PEAK_V = 0.20540`
+// projects to ~1.036 across corners/mid-lane chord; glow band midpoint ~1.036): seven orange
+// SHINBI digits centred at 12 o'clock, "SCORE" 13.8° left of them, the difficulty and level
+// ("NORMAL/Lv.1") 22° right, the song title 46° right.
+/// Median projected radius (playfield units) of the pink judgement ring (`stage::RING_PEAK_V`).
+pub const RIM_RING_RADIUS: f32 = 1.036;
+/// Score digits: zero-padded width, cell height (as [`COMBO_DIGIT_H`]), centre radius (offset
+/// by half the x-height skew so digits' visual ink centre sits on [`RIM_RING_RADIUS`]), pitch
 /// along the arc and colour.
 pub const SCORE_DIGITS: usize = 7;
 pub const SCORE_DIGIT_H: f32 = 0.042 * 97.0 / 58.0;
-pub const SCORE_RADIUS: f32 = 1.018 + SCORE_DIGIT_H * 3.5 / 97.0;
+pub const SCORE_RADIUS: f32 = RIM_RING_RADIUS + SCORE_DIGIT_H * 4.0 / 98.0;
 pub const SCORE_PITCH: f32 = 0.044;
 pub const SCORE_COLOR: Rgba = [1.0, 0.68, 0.10, 1.0];
 /// Rim texts: angle clockwise from 12 o'clock (degrees), centre radius, box height and width
 /// stretch (the game spaces its letters wider than the font).
-pub const SCORE_LABEL_AT: (f32, f32, f32, f32) = (-13.8, 1.03, 0.036, 1.2);
+pub const SCORE_LABEL_AT: (f32, f32, f32, f32) = (-13.8, RIM_RING_RADIUS, 0.036, 1.2);
 pub const SCORE_LABEL_COLOR: Rgba = [0.86, 0.42, 0.08, 1.0];
-pub const DIFFICULTY_AT: (f32, f32, f32, f32) = (22.0, 1.035, 0.05, 1.25);
-pub const TITLE_AT: (f32, f32, f32, f32) = (46.0, 1.03, 0.05, 1.0);
+pub const DIFFICULTY_AT: (f32, f32, f32, f32) = (22.0, RIM_RING_RADIUS, 0.05, 1.25);
+pub const TITLE_AT: (f32, f32, f32, f32) = (46.0, RIM_RING_RADIUS, 0.05, 1.0);
 pub const TITLE_COLOR: Rgba = [1.0, 0.55, 0.85, 1.0];
 /// Longest title arc (degrees); longer titles are squeezed.
 pub const TITLE_MAX_DEG: f32 = 26.0;

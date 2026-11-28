@@ -166,6 +166,8 @@ pub fn run(setup: Setup, fonts: Fonts) -> Result<(), ShellError> {
         play: None,
         summary: None,
         results_at: Instant::now(),
+        results_skip: ResultsSkip::default(),
+        rim_flash: None,
         timer_at: Instant::now(),
         last_spec: None,
         hits: None,
@@ -216,10 +218,14 @@ struct Gfx {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    ui_dir: PathBuf,
+    render_scale: u8,
     renderer: Renderer,
     text: TextRenderer,
     /// `uM_WCbg000` behind the select menus (`None` without the exported textures).
     backdrop: Option<MenuBackdrop>,
+    blit: BlitPipeline,
+    offscreen: Option<OffscreenTarget>,
     /// Clock of the backdrop material (`View.GameTime`).
     started: Instant,
     /// Supported surface present modes cached from adapter capabilities.
@@ -228,6 +234,204 @@ struct Gfx {
     mode: String,
     /// Seconds per refresh of the window's monitor (0 = unknown).
     period: f64,
+}
+
+const BLIT_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
+    let corner = vec2<f32>(f32(i & 1u), f32((i >> 1u) & 1u));
+    var o: VsOut;
+    o.pos = vec4<f32>(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+    o.uv = corner;
+    return o;
+}
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(src_tex, src_samp, in.uv);
+}
+"#;
+
+struct BlitPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+impl BlitPipeline {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("render scale blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("render scale blit"),
+            bind_group_layouts: &[&bind_layout],
+            push_constant_ranges: &[],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("render scale blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("render scale blit"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("render scale blit"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            pipeline,
+            bind_layout,
+            sampler,
+        }
+    }
+
+    fn draw(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::BindGroup,
+        dst: &wgpu::TextureView,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("render scale blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, src, &[]);
+        pass.draw(0..4, 0..1);
+    }
+}
+
+struct OffscreenTarget {
+    size: [u32; 2],
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+}
+
+impl OffscreenTarget {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        blit: &BlitPipeline,
+        [width, height]: [u32; 2],
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scaled frame"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scaled frame"),
+            layout: &blit.bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&blit.sampler),
+                },
+            ],
+        });
+        Self {
+            size: [width.max(1), height.max(1)],
+            _texture: texture,
+            view,
+            bind,
+        }
+    }
+}
+
+fn scale_input_pos(physical: [f32; 2], swap_size: [u32; 2], render_size: [u32; 2]) -> [f32; 2] {
+    if swap_size == render_size || swap_size.contains(&0) {
+        return physical;
+    }
+    [
+        physical[0] * (render_size[0] as f32 / swap_size[0] as f32),
+        physical[1] * (render_size[1] as f32 / swap_size[1] as f32),
+    ]
+}
+
+fn backdrop_circle_r_uv_sq(size: [u32; 2], rect: Rect) -> f32 {
+    if rect.w <= 0.0 || size.contains(&0) {
+        return 0.0;
+    }
+    let side = 2.0 * (crate::canvas::CIRCLE_R + 4.0);
+    let circle_w = Canvas::fit(size[0] as f32, size[1] as f32)
+        .rect([0.0, 0.0], [side, side], crate::canvas::MID)
+        .w;
+    let r_uv = 0.5 * (circle_w / rect.w);
+    r_uv * r_uv
 }
 
 /// Where one [`Gfx::draw`] spent its time.
@@ -282,7 +486,9 @@ impl Gfx {
             .current_monitor()
             .and_then(|m| m.refresh_rate_millihertz())
             .map_or(0.0, |mhz| 1000.0 / f64::from(mhz));
-        let mut renderer = Renderer::new(&device, &queue, config.format);
+        let render_scale = save::clamp_render_scale(settings.render_scale);
+        let msaa_samples = u32::from(save::clamp_msaa_samples(settings.msaa_samples));
+        let mut renderer = Renderer::new_with_samples(&device, &queue, config.format, msaa_samples);
         renderer.load_sprites(ui_dir);
         let mut text = TextRenderer::new(&device, &queue, config.format, fonts);
         text.set_image_texture(options::MONITOR_KEY, renderer.background_display());
@@ -292,6 +498,7 @@ impl Gfx {
             config.format,
             &ui_dir.join("UI").join("Textures"),
         );
+        let blit = BlitPipeline::new(&device, config.format);
         Ok(Self {
             window,
             instance,
@@ -299,9 +506,13 @@ impl Gfx {
             device,
             queue,
             config,
+            ui_dir: ui_dir.to_path_buf(),
+            render_scale,
             renderer,
             text,
             backdrop,
+            blit,
+            offscreen: None,
             started: Instant::now(),
             present_modes: caps.present_modes,
             mode,
@@ -325,6 +536,27 @@ impl Gfx {
         if let Some(surface) = &self.surface {
             surface.configure(&self.device, &self.config);
         }
+        self.render_scale = save::clamp_render_scale(settings.render_scale);
+        let render_size = self.render_size();
+        if render_size == [self.config.width.max(1), self.config.height.max(1)] {
+            self.offscreen = None;
+        }
+        let want_samples = u32::from(save::clamp_msaa_samples(settings.msaa_samples));
+        if self.renderer.samples() != want_samples {
+            let mut renderer = Renderer::new_with_samples(
+                &self.device,
+                &self.queue,
+                self.config.format,
+                want_samples,
+            );
+            renderer.load_sprites(&self.ui_dir);
+            renderer.set_background_brightness(save::bg_brightness_factor(
+                settings.background_brightness,
+            ));
+            self.text
+                .set_image_texture(options::MONITOR_KEY, renderer.background_display());
+            self.renderer = renderer;
+        }
         self.period = self
             .window
             .current_monitor()
@@ -335,17 +567,34 @@ impl Gfx {
             self.config.present_mode, self.config.desired_maximum_frame_latency
         );
         log::info!(
-            "display applied: {}x{}, {}{}",
+            "display applied: {}x{} (render {}x{}, {}%, {}x MSAA), {}{}",
             self.config.width,
             self.config.height,
+            render_size[0],
+            render_size[1],
+            self.render_scale,
+            want_samples,
             self.mode,
             if cli_windowed { " (--windowed)" } else { "" }
         );
         is_vsync_mode(mode)
     }
 
+    fn render_size(&self) -> [u32; 2] {
+        save::scaled_render_size([self.config.width, self.config.height], self.render_scale)
+    }
+
     fn size(&self) -> [f32; 2] {
-        [self.config.width as f32, self.config.height as f32]
+        let [w, h] = self.render_size();
+        [w as f32, h as f32]
+    }
+
+    fn to_render_px(&self, physical: [f32; 2]) -> [f32; 2] {
+        scale_input_pos(
+            physical,
+            [self.config.width.max(1), self.config.height.max(1)],
+            self.render_size(),
+        )
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -408,15 +657,38 @@ impl Gfx {
     ) -> DrawTimes {
         let t1 = Instant::now();
         images.receive(&mut self.text);
-        let target = frame
+        let swap_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let swap_size = [self.config.width.max(1), self.config.height.max(1)];
+        let render_size = self.render_size();
+        let use_offscreen = render_size != swap_size;
+        if use_offscreen {
+            if self
+                .offscreen
+                .as_ref()
+                .is_none_or(|o| o.size != render_size)
+            {
+                self.offscreen = Some(OffscreenTarget::new(
+                    &self.device,
+                    self.config.format,
+                    &self.blit,
+                    render_size,
+                ));
+            }
+        } else {
+            self.offscreen = None;
+        }
+        let target = self
+            .offscreen
+            .as_ref()
+            .filter(|_| use_offscreen)
+            .map_or(&swap_view, |o| &o.view);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let size = [self.config.width, self.config.height];
         self.renderer
-            .render_with_notes(&mut encoder, &target, size, scene, notes, stage);
+            .render_with_notes(&mut encoder, target, render_size, scene, notes, stage);
         match monitor {
             MonitorDraw::Static(frame) => {
                 self.renderer.render_background_display(&mut encoder, frame);
@@ -428,9 +700,18 @@ impl Gfx {
         }
         if let (Some(rect), Some(b)) = (view.backdrop, &self.backdrop) {
             let t = self.started.elapsed().as_secs_f32();
-            b.draw(&self.queue, &mut encoder, &target, size, rect, t);
+            let circle_r2 = backdrop_circle_r_uv_sq(render_size, rect);
+            b.draw_circle(
+                &self.queue,
+                &mut encoder,
+                target,
+                render_size,
+                rect,
+                t,
+                circle_r2,
+            );
         }
-        self.text.begin(size);
+        self.text.begin(render_size);
         for item in &view.items {
             match item {
                 Item::Fill { rect, color } => self.text.fill(*rect, *color),
@@ -501,7 +782,10 @@ impl Gfx {
                 }
             }
         }
-        self.text.render(&mut encoder, &target);
+        self.text.render(&mut encoder, target);
+        if use_offscreen && let Some(offscreen) = &self.offscreen {
+            self.blit.draw(&mut encoder, &offscreen.bind, &swap_view);
+        }
         self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         let t2 = Instant::now();
@@ -732,6 +1016,10 @@ struct App {
     summary: Option<Summary>,
     /// When the results screen appeared (its entry animation).
     results_at: Instant,
+    /// One-click skip state for [`Screen::Results`] entry animation (prevents click-through).
+    results_skip: ResultsSkip,
+    /// Last triggered or pressed rim button action and timestamp for brief flash highlight.
+    rim_flash: Option<(Action, Instant)>,
     /// When the running menu countdown started ([`screen::time_limit`]).
     timer_at: Instant,
     last_spec: Option<PlaySpec>,
@@ -785,15 +1073,74 @@ enum MonitorDraw<'a> {
     Video,
 }
 
+/// 1-click/tap skip state for [`Screen::Results`] entry animations: snapping immediately to the
+/// settled state on press/confirm while consuming the matching release/tap so `GO`/`RETRY`
+/// cannot trigger on the same click.
+#[derive(Debug, Default)]
+struct ResultsSkip {
+    skipped_at: Option<Instant>,
+    consumed_pointers: HashSet<u64>,
+}
+
+impl ResultsSkip {
+    fn reset(&mut self) {
+        self.skipped_at = None;
+        self.consumed_pointers.clear();
+    }
+
+    fn elapsed(&self, results_at: Instant) -> f32 {
+        match self.skipped_at {
+            Some(at) => results::GO_AT + at.elapsed().as_secs_f32(),
+            None => results_at.elapsed().as_secs_f32(),
+        }
+    }
+
+    fn skip_now(&mut self, screen: Screen, wipe_active: bool, results_at: Instant) -> bool {
+        if screen != Screen::Results || wipe_active || results::is_settled(self.elapsed(results_at))
+        {
+            return false;
+        }
+        self.skipped_at = Some(Instant::now());
+        true
+    }
+
+    fn on_pointer_press(
+        &mut self,
+        id: u64,
+        screen: Screen,
+        wipe_active: bool,
+        results_at: Instant,
+    ) -> bool {
+        if self.skip_now(screen, wipe_active, results_at) {
+            self.consumed_pointers.insert(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_pointer_tap(
+        &mut self,
+        id: u64,
+        screen: Screen,
+        wipe_active: bool,
+        results_at: Instant,
+    ) -> bool {
+        self.consumed_pointers.remove(&id) || self.skip_now(screen, wipe_active, results_at)
+    }
+
+    fn release(&mut self, id: u64) {
+        self.consumed_pointers.remove(&id);
+    }
+}
+
 #[derive(Debug)]
 struct MonitorVideo {
     song_id: u32,
-    difficulty: wacca_chart::Difficulty,
     path: PathBuf,
     play_size: u32,
     player: Option<wacca_video::VideoPlayer>,
-    started: Instant,
-    start_secs: f64,
+    fallback_clock: Instant,
     shown_index: Option<u64>,
     uploaded: bool,
     failed: bool,
@@ -819,18 +1166,44 @@ fn preview_start_secs(
     base
 }
 
+/// Target movie timestamp (s) for live BGA preview on `Screen::Options`: follows active
+/// preview audio strictly (including loops back to `w.begin`), falling back to looping
+/// over `preview::Window` when preview audio is unavailable.
+#[allow(clippy::too_many_arguments)]
+fn monitor_target_secs(
+    song_id: u32,
+    song_preview_begin: f64,
+    song_preview_seconds: f64,
+    preview_song: Option<u32>,
+    preview_window: Option<preview::Window>,
+    audio_pos: f64,
+    fallback_elapsed: f64,
+    ended: bool,
+) -> f64 {
+    if preview_song == Some(song_id)
+        && let Some(w) = preview_window
+        && audio_pos.is_finite()
+        && audio_pos >= 0.0
+    {
+        return if audio_pos < w.begin + w.len {
+            audio_pos
+        } else {
+            w.begin
+        };
+    }
+    let w = preview::Window::new(song_preview_begin, song_preview_seconds);
+    if ended {
+        return w.begin;
+    }
+    if w.len > 0.0 && fallback_elapsed.is_finite() && fallback_elapsed >= 0.0 {
+        return w.begin + (fallback_elapsed % w.len);
+    }
+    w.begin
+}
+
 impl MonitorVideo {
-    fn matches(
-        &self,
-        song_id: u32,
-        difficulty: wacca_chart::Difficulty,
-        path: &Path,
-        play_size: u32,
-    ) -> bool {
-        self.song_id == song_id
-            && self.difficulty == difficulty
-            && self.path == path
-            && self.play_size == play_size
+    fn matches(&self, song_id: u32, path: &Path, play_size: u32) -> bool {
+        self.song_id == song_id && self.path == path && self.play_size == play_size
     }
 }
 
@@ -875,7 +1248,7 @@ impl App {
             self.clear_monitor();
             return;
         }
-        let Some((song_id, difficulty, bpm, preview_begin, preview_seconds, movie_name)) =
+        let Some((song_id, _difficulty, bpm, preview_begin, preview_seconds, movie_name)) =
             self.s.menu.list.chart().map(|(s, c)| {
                 (
                     s.id,
@@ -901,17 +1274,17 @@ impl App {
         let play_size = self
             .gfx
             .as_ref()
-            .map_or(1080, |g| {
+            .map_or(wacca_video::MAX_DECODE_SIZE, |g| {
                 let [w, h] = g.size();
                 w.min(h).round() as u32
             })
-            .max(2);
+            .clamp(2, wacca_video::MAX_DECODE_SIZE);
         match want_movie {
             Some((ffmpeg, path)) => {
                 let need_new = self
                     .monitor_video
                     .as_ref()
-                    .is_none_or(|mv| !mv.matches(song_id, difficulty, &path, play_size));
+                    .is_none_or(|mv| !mv.matches(song_id, &path, play_size));
                 if need_new {
                     // Stop any active preview ffmpeg child before opening the new stream.
                     self.monitor_video = None;
@@ -934,33 +1307,26 @@ impl App {
                     } else {
                         None
                     };
-                    let (player, effective_start, failed) = match opened {
+                    let (player, failed) = match opened {
                         Some(Ok(p)) => {
                             let failed = p.is_failed();
-                            let effective = if !failed && p.is_seeking() {
-                                start_secs
-                            } else {
-                                0.0
-                            };
-                            (Some(p), effective, failed)
+                            (Some(p), failed)
                         }
                         Some(Err(e)) => {
                             log::warn!(
                                 "monitor movie {}: {e}; using background scene",
                                 path.display()
                             );
-                            (None, 0.0, true)
+                            (None, true)
                         }
-                        None => (None, 0.0, true),
+                        None => (None, true),
                     };
                     self.monitor_video = Some(MonitorVideo {
                         song_id,
-                        difficulty,
                         path,
                         play_size,
                         player,
-                        started: Instant::now(),
-                        start_secs: effective_start,
+                        fallback_clock: Instant::now(),
                         shown_index: None,
                         uploaded: false,
                         failed,
@@ -970,19 +1336,25 @@ impl App {
                     && !mv.failed
                     && let Some(player) = &mut mv.player
                 {
-                    if player.is_ended() {
-                        if !mv.uploaded && mv.start_secs > 0.0 {
-                            mv.start_secs = 0.0;
-                        }
-                        mv.started = Instant::now();
+                    let audio_synced =
+                        self.preview.song == Some(song_id) && self.preview.window.is_some();
+                    if player.is_ended() && !audio_synced {
+                        mv.fallback_clock = Instant::now();
                     }
                     let seeking_before = player.is_seeking();
-                    let t = if seeking_before {
-                        mv.started = Instant::now();
-                        mv.start_secs
-                    } else {
-                        mv.start_secs + mv.started.elapsed().as_secs_f64()
-                    };
+                    if seeking_before && !audio_synced {
+                        mv.fallback_clock = Instant::now();
+                    }
+                    let t = monitor_target_secs(
+                        song_id,
+                        preview_begin,
+                        preview_seconds,
+                        self.preview.song,
+                        self.preview.window,
+                        self.s.player.position(),
+                        mv.fallback_clock.elapsed().as_secs_f64(),
+                        player.is_ended(),
+                    );
                     if let Some(frame) = player.frame_at(t) {
                         let is_new = !mv.uploaded || mv.shown_index != Some(frame.index);
                         if is_new
@@ -995,8 +1367,8 @@ impl App {
                             mv.uploaded = true;
                         }
                     }
-                    if seeking_before && !player.is_seeking() {
-                        mv.started = Instant::now();
+                    if seeking_before && !player.is_seeking() && !audio_synced {
+                        mv.fallback_clock = Instant::now();
                     }
                     if player.is_failed() {
                         mv.failed = true;
@@ -1026,6 +1398,24 @@ impl App {
 
     fn size(&self) -> [f32; 2] {
         self.gfx.as_ref().map_or([1.0, 1.0], Gfx::size)
+    }
+
+    fn to_render_px(&self, physical: [f32; 2]) -> [f32; 2] {
+        self.gfx
+            .as_ref()
+            .map_or(physical, |g| g.to_render_px(physical))
+    }
+
+    fn rescale_cursor(&mut self, old_size: [f32; 2]) {
+        let new_size = self.size();
+        if old_size != new_size
+            && old_size[0] > 0.0
+            && old_size[1] > 0.0
+            && let Some(c) = &mut self.cursor
+        {
+            c[0] *= new_size[0] / old_size[0];
+            c[1] *= new_size[1] / old_size[1];
+        }
     }
 
     fn view(&self) -> View {
@@ -1061,13 +1451,30 @@ impl App {
         }
     }
 
+    fn results_elapsed(&self) -> f32 {
+        self.results_skip.elapsed(self.results_at)
+    }
+
+    fn trigger_rim_flash(&mut self, action: Action) {
+        self.rim_flash = Some((action, Instant::now()));
+    }
+
+    fn rim_anim(&self) -> crate::canvas::RimAnim {
+        let time = self.s.started.elapsed().as_secs_f32();
+        let flash = self.rim_flash.and_then(|(action, at)| {
+            let intensity = chrome::rim_flash_intensity(at.elapsed().as_secs_f32());
+            (intensity > 0.0).then_some((action, intensity))
+        });
+        crate::canvas::RimAnim { time, flash }
+    }
+
     /// Seconds left on the current screen's countdown, if the `menu_timers` setting shows one.
     fn countdown(&self) -> Option<u32> {
         let limit = screen::time_limit(self.screen).filter(|_| self.s.menu.settings.menu_timers)?;
         let mut elapsed = self.timer_at.elapsed().as_secs_f32();
         if self.screen == Screen::Results {
             // The results countdown starts with GO (E3: "15" when GO appears).
-            elapsed = self.results_at.elapsed().as_secs_f32() - results::GO_AT;
+            elapsed = self.results_elapsed() - results::GO_AT;
             if elapsed < 0.0 {
                 return None;
             }
@@ -1080,14 +1487,19 @@ impl App {
         let [w, h] = self.size();
         let canvas = Canvas::fit(w, h);
         let since = self.entered.elapsed().as_secs_f32();
+        let rim = self.rim_anim();
         match screen {
-            Screen::Title => title::view(canvas, since),
+            Screen::Title => title::view_with_rim(canvas, since, rim),
             Screen::NamePrompt => name_prompt::view(canvas, &m.name_prompt, since),
-            Screen::DisplayOptions => {
-                display_options::view(canvas, &m.display, &m.settings, self.s.windowed)
-            }
-            Screen::ModeSelect => mode::view(canvas, since, &self.plate()),
-            Screen::Category => category::view(
+            Screen::DisplayOptions => display_options::view_with_rim(
+                canvas,
+                &m.display,
+                &m.settings,
+                self.s.windowed,
+                rim,
+            ),
+            Screen::ModeSelect => mode::view_with_rim(canvas, since, &self.plate(), rim),
+            Screen::Category => category::view_with_rim(
                 canvas,
                 &m.list,
                 m.category,
@@ -1095,16 +1507,18 @@ impl App {
                 since,
                 &self.s.save,
                 &self.plate(),
+                rim,
             ),
-            Screen::SongSelect => select_ui::view(
+            Screen::SongSelect => select_ui::view_with_rim(
                 canvas,
                 &m.list,
                 self.wheel,
                 since,
                 &self.s.save,
                 &self.plate(),
+                rim,
             ),
-            Screen::Options => options::view(
+            Screen::Options => options::view_with_rim(
                 canvas,
                 &m.options,
                 (&m.settings, m.autoplay),
@@ -1117,6 +1531,7 @@ impl App {
                         self.gfx.as_ref().is_some_and(|g| g.text.has_image(k))
                     }),
                 ),
+                rim,
             ),
             Screen::Calibrate => {
                 let pos = self.s.player.position();
@@ -1128,7 +1543,7 @@ impl App {
             Screen::Results => self
                 .summary
                 .as_ref()
-                .map(|s| results::view(s, canvas, self.results_at.elapsed().as_secs_f32()))
+                .map(|s| results::view_with_rim(s, canvas, self.results_elapsed(), rim))
                 .unwrap_or_default(),
             Screen::Play => {
                 let [w, h] = self.size();
@@ -1156,10 +1571,12 @@ impl App {
         if e == Event::ApplyDisplay && self.screen == Screen::DisplayOptions {
             self.s.menu.display.apply_to(&mut self.s.menu.settings);
             self.save_settings();
+            let old_size = self.size();
             if let Some(gfx) = &mut self.gfx {
                 let vsync = gfx.apply_display(&self.s.menu.settings, self.s.windowed);
                 self.pacer = pacer_for(vsync, gfx.period);
             }
+            self.rescale_cursor(old_size);
             return;
         }
         if e == Event::Confirm && self.screen == Screen::NamePrompt {
@@ -1213,6 +1630,9 @@ impl App {
                 if s != Screen::Options {
                     self.clear_monitor();
                 }
+                if self.screen == Screen::Results && s != Screen::Results {
+                    self.results_skip.reset();
+                }
                 self.screen = s;
                 self.entered = Instant::now();
             }
@@ -1241,8 +1661,11 @@ impl App {
     }
 
     fn start_play(&mut self, spec: PlaySpec) {
-        let [w, h] = self.gfx.as_ref().map_or([1080.0; 2], Gfx::size);
-        let video_size = (w.min(h).round() as u32).max(2);
+        let [w, h] = self
+            .gfx
+            .as_ref()
+            .map_or([wacca_video::MAX_DECODE_SIZE as f32; 2], Gfx::size);
+        let video_size = (w.min(h).round() as u32).clamp(2, wacca_video::MAX_DECODE_SIZE);
         let preloaded_audio = self.preview.stop_for_play(&self.s.player);
         let preloaded_video = if self.s.menu.settings.background_video {
             self.take_monitor_video(spec.movie.as_deref(), video_size)
@@ -1260,6 +1683,7 @@ impl App {
             bonus_effect: m.settings.bonus_effect,
             bar_lines: m.settings.bar_lines,
             touch_guide: m.settings.touch_guide,
+            low_effects: m.settings.effects_quality == save::EffectsQuality::Low,
             speed: f64::from(m.settings.practice_speed),
         };
         if let Some(gfx) = &mut self.gfx {
@@ -1373,6 +1797,7 @@ impl App {
             rp,
         });
         self.results_at = Instant::now();
+        self.results_skip.reset();
         self.event(event_loop, Event::PlayOver);
     }
 
@@ -1539,6 +1964,14 @@ impl App {
         if self.wipe.is_some() {
             return;
         }
+        if matches!(a, Action::Confirm | Action::Retry | Action::Back)
+            && self
+                .results_skip
+                .skip_now(self.screen, false, self.results_at)
+        {
+            return;
+        }
+        self.trigger_rim_flash(a);
         if let Some(sound) = menu_audio::sound_for(a) {
             let s = &self.s;
             self.menu_sounds.play(sound, &s.player, s.se.as_ref());
@@ -1736,6 +2169,21 @@ impl App {
         if self.screen == Screen::Calibrate && down == Some(true) && self.view().hit(p).is_none() {
             self.calibration_tap();
         }
+        // Results intro: skip straight to final results on press and consume the matching tap.
+        let skip_consumed = down == Some(true)
+            && self.results_skip.on_pointer_press(
+                id,
+                self.screen,
+                self.wipe.is_some(),
+                self.results_at,
+            );
+        if down == Some(true)
+            && self.wipe.is_none()
+            && !skip_consumed
+            && let Some(a) = self.view().hit(p)
+        {
+            self.trigger_rim_flash(a);
+        }
         let g = self.pointers.entry(id).or_default();
         let gesture = match down {
             Some(true) => {
@@ -1747,6 +2195,16 @@ impl App {
         };
         match gesture {
             Some(Gesture::Tap(at)) => {
+                if skip_consumed
+                    || self.results_skip.on_pointer_tap(
+                        id,
+                        self.screen,
+                        self.wipe.is_some(),
+                        self.results_at,
+                    )
+                {
+                    return;
+                }
                 if let Some(a) = self.view().hit(at) {
                     self.action(event_loop, a);
                 }
@@ -1759,6 +2217,9 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if down == Some(false) {
+            self.results_skip.release(id);
         }
     }
 
@@ -1789,7 +2250,7 @@ impl App {
     }
 
     fn touch(&mut self, event_loop: &ActiveEventLoop, t: Touch) {
-        let p = [t.location.x as f32, t.location.y as f32];
+        let p = self.to_render_px([t.location.x as f32, t.location.y as f32]);
         let down = match t.phase {
             TouchPhase::Started => Some(true),
             TouchPhase::Moved => None,
@@ -2116,6 +2577,7 @@ impl App {
                 );
                 self.summary = Some(results::demo(&title, &artist, &jacket, self.plate()));
                 self.results_at = Instant::now();
+                self.results_skip.reset();
             }
         }
         self.screen = initial_screen(
@@ -2276,9 +2738,11 @@ impl ApplicationHandler for App {
                 self.exit_app(event_loop);
             }
             WindowEvent::Resized(size) => {
+                let old_size = self.size();
                 if let Some(gfx) = &mut self.gfx {
                     gfx.resize(size.width, size.height);
                 }
+                self.rescale_cursor(old_size);
             }
             WindowEvent::ModifiersChanged(m) => self.alt = m.state().alt_key(),
             // Android's back button: pause (and quit from the pause menu) in play, back elsewhere.
@@ -2321,7 +2785,7 @@ impl ApplicationHandler for App {
                 position: PhysicalPosition { x, y },
                 ..
             } => {
-                let p = [x as f32, y as f32];
+                let p = self.to_render_px([x as f32, y as f32]);
                 self.cursor = Some(p);
                 if self.mouse_down {
                     self.pointer(event_loop, MOUSE_ID, p, None);
@@ -2395,6 +2859,64 @@ mod tests {
     }
 
     #[test]
+    fn monitor_video_tracks_live_audio_and_loops_with_preview_window() {
+        let win = preview::Window::new(45.0, 30.0);
+        // Tracks live audio position from the very beginning and across every loop wrap.
+        assert_eq!(
+            monitor_target_secs(7, 45.0, 30.0, Some(7), Some(win), 45.0, 0.5, false),
+            45.0
+        );
+        assert_eq!(
+            monitor_target_secs(7, 45.0, 30.0, Some(7), Some(win), 62.35, 99.0, false),
+            62.35
+        );
+        // Right past window end (before/as PreviewPlayer::update wraps audio) returns win.begin.
+        assert_eq!(
+            monitor_target_secs(7, 45.0, 30.0, Some(7), Some(win), 75.05, 30.1, false),
+            45.0
+        );
+        // Once audio seeks back to win.begin, BGA stays locked to win.begin.
+        assert_eq!(
+            monitor_target_secs(7, 45.0, 30.0, Some(7), Some(win), 45.02, 30.2, false),
+            45.02
+        );
+        // Silent fallback (no active preview audio) loops cleanly over preview::Window.
+        assert_eq!(
+            monitor_target_secs(7, 45.0, 30.0, None, None, 0.0, 35.0, false),
+            50.0
+        );
+        assert_eq!(
+            monitor_target_secs(7, 45.0, 30.0, None, None, 0.0, 10.0, true),
+            45.0
+        );
+    }
+
+    #[test]
+    fn results_skip_completes_intro_once_without_click_through() {
+        let mut skip = ResultsSkip::default();
+        let fresh = Instant::now();
+
+        // Wipe active or non-results screens never consume or skip.
+        assert!(!skip.on_pointer_press(1, Screen::SongSelect, false, fresh));
+        assert!(!skip.on_pointer_press(1, Screen::Results, true, fresh));
+
+        // First press during Results entry intro completes animation AND marks pointer consumed.
+        assert!(skip.on_pointer_press(1, Screen::Results, false, fresh));
+        assert!(results::is_settled(skip.elapsed(fresh)));
+
+        // Matching release/tap of the SAME click/touch is swallowed (no click-through to GO/RETRY).
+        assert!(skip.on_pointer_tap(1, Screen::Results, false, fresh));
+
+        // Next click after settling passes straight through to GO/RETRY.
+        assert!(!skip.on_pointer_press(1, Screen::Results, false, fresh));
+        assert!(!skip.on_pointer_tap(1, Screen::Results, false, fresh));
+
+        // Reset restores normal entry timing for the next play's Results screen.
+        skip.reset();
+        assert!(!results::is_settled(skip.elapsed(fresh)));
+    }
+
+    #[test]
     fn initial_screen_prompts_name_before_title_only_when_unconfigured() {
         assert_eq!(initial_screen(None, false, false), Screen::NamePrompt);
         assert_eq!(initial_screen(None, false, true), Screen::Title);
@@ -2435,5 +2957,39 @@ mod tests {
         assert_eq!(center_alpha, 255);
         assert!(winit::window::Icon::from_rgba(rgba, w, h).is_ok());
         assert!(load_window_icon().is_some());
+    }
+
+    #[test]
+    fn scale_input_and_blit_shader_and_backdrop_radius() {
+        assert_eq!(
+            scale_input_pos([1368.0, 912.0], [2736, 1824], [2736, 1824]),
+            [1368.0, 912.0]
+        );
+        assert_eq!(
+            scale_input_pos([1368.0, 912.0], [2736, 1824], [1368, 912]),
+            [684.0, 456.0]
+        );
+        assert_eq!(
+            scale_input_pos([50.0, 50.0], [0, 1080], [50, 540]),
+            [50.0, 50.0]
+        );
+
+        let size = [1920, 1080];
+        let c = Canvas::fit(size[0] as f32, size[1] as f32);
+        let select_rect = c.rect([0.0, 0.0], [chrome::SELECT_BACKDROP; 2], crate::canvas::MID);
+        let r2_select = backdrop_circle_r_uv_sq(size, select_rect);
+        assert!(r2_select > 0.14 && r2_select < 0.16, "r2={r2_select}");
+
+        let mode_rect = c.rect([0.0, 0.0], [chrome::MODE_BACKDROP; 2], crate::canvas::MID);
+        let r2_mode = backdrop_circle_r_uv_sq(size, mode_rect);
+        assert!(r2_mode > 0.24 && r2_mode < 0.25, "r2={r2_mode}");
+
+        let module = wgpu::naga::front::wgsl::parse_str(BLIT_WGSL).unwrap();
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
     }
 }

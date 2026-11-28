@@ -209,9 +209,6 @@ impl NoteLayer {
                 address_mode_v: v,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
-                // Required with anisotropy (the textures have a single mip).
-                mipmap_filter: wgpu::FilterMode::Linear,
-                anisotropy_clamp: 8,
                 ..Default::default()
             })
         };

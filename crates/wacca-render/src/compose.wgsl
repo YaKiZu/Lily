@@ -73,7 +73,7 @@ fn scene_at(p: vec2<i32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let q = vec2<i32>(pos.xy);
+    let q = vec2<i32>(pos.xy) - vec2<i32>(view.hud.yz);
     var c = scene_at(q) * TAA_W.x;
     c += (scene_at(q + vec2<i32>(1, 0)) + scene_at(q - vec2<i32>(1, 0)) + scene_at(q + vec2<i32>(0, 1))
         + scene_at(q - vec2<i32>(0, 1))) * TAA_W.y;

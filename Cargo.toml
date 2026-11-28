@@ -24,3 +24,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

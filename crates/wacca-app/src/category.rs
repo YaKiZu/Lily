@@ -188,6 +188,7 @@ fn stats(p: &mut Painter, list: &SongList, genre: i8, d: Difficulty, save: &Save
 /// The category screen. `cursor` indexes [`SongList::genres`]; `shift` is the wheel's visual
 /// offset in panels (eases to 0 after a move); `t` is the elapsed screen time (s) for the
 /// central frame halo/flash animation.
+#[cfg(test)]
 pub fn view(
     c: Canvas,
     list: &SongList,
@@ -197,7 +198,31 @@ pub fn view(
     save: &SaveData,
     who: &chrome::Player,
 ) -> View {
-    let mut p = Painter::new(c);
+    view_with_rim(
+        c,
+        list,
+        cursor,
+        shift,
+        t,
+        save,
+        who,
+        crate::canvas::RimAnim::idle(t),
+    )
+}
+
+/// Genre / category selection wheel with explicit rim halo animation state.
+#[allow(clippy::too_many_arguments)]
+pub fn view_with_rim(
+    c: Canvas,
+    list: &SongList,
+    cursor: usize,
+    shift: f32,
+    t: f32,
+    save: &SaveData,
+    who: &chrome::Player,
+    rim: crate::canvas::RimAnim,
+) -> View {
+    let mut p = Painter::new(c).with_rim(rim);
     chrome::background(&mut p, chrome::SELECT_BACKDROP);
     let genres = list.genres();
     let n = genres.len() as i64;
@@ -311,7 +336,7 @@ mod tests {
         let decide_halos = v
             .items
             .iter()
-            .filter(|i| matches!(i, crate::ui::Item::Image { key, tint, .. } if key.ends_with("uT_CMbtn005") && *tint == chrome::DECIDE_BTN))
+            .filter(|i| matches!(i, crate::ui::Item::Image { key, tint, .. } if key.contains("uT_CMbtn0") && *tint == chrome::DECIDE_BTN))
             .count();
         assert_eq!(decide_halos, 3);
     }

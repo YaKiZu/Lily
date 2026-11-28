@@ -517,7 +517,7 @@ impl BgLayer {
     }
 
     pub(crate) fn set_brightness(&mut self, queue: &wgpu::Queue, brightness: f32) {
-        crate::stage_gpu::write_brightness(
+        let _ = crate::stage_gpu::write_brightness(
             queue,
             &self.quad_uniform,
             &mut self.quad_brightness,

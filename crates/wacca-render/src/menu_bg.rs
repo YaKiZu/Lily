@@ -220,8 +220,29 @@ impl MenuBackdrop {
         rect: Rect,
         time: f32,
     ) {
+        self.draw_circle(queue, encoder, target, size, rect, time, 0.0);
+    }
+
+    /// Like [`MenuBackdrop::draw`], discarding fragments outside squared UV radius
+    /// `circle_r_uv_sq` around the quad centre when `> 0.0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_circle(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        rect: Rect,
+        time: f32,
+        circle_r_uv_sq: f32,
+    ) {
         let c = clip_rect(rect, [size[0] as f32, size[1] as f32]);
-        let data: [f32; 8] = [c[0], c[1], c[2], c[3], time, 0.0, 0.0, 0.0];
+        let r2 = if circle_r_uv_sq.is_finite() && circle_r_uv_sq > 0.0 {
+            circle_r_uv_sq
+        } else {
+            0.0
+        };
+        let data: [f32; 8] = [c[0], c[1], c[2], c[3], time, r2, 0.0, 0.0];
         queue.write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("menu backdrop"),
@@ -255,5 +276,16 @@ mod tests {
             h: 50.0,
         };
         assert_eq!(clip_rect(r, [200.0, 100.0]), [-1.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn menu_bg_shader_validates() {
+        let module = wgpu::naga::front::wgsl::parse_str(include_str!("menu_bg.wgsl")).unwrap();
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
     }
 }

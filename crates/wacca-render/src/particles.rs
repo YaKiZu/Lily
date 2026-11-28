@@ -640,11 +640,15 @@ struct Instance {
     key: Option<u64>,
 }
 
+/// Conservative particle budget when Low effects mode is active on iGPUs.
+pub const LOW_QUALITY_MAX_PARTICLES: usize = 160;
+
 /// The live effects: system instances and their particles.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParticleWorld {
     instances: Vec<Instance>,
     seed: u32,
+    max_particles: Option<usize>,
 }
 
 impl Default for ParticleWorld {
@@ -652,6 +656,7 @@ impl Default for ParticleWorld {
         Self {
             instances: Vec::new(),
             seed: 0x2545_f491,
+            max_particles: None,
         }
     }
 }
@@ -687,9 +692,45 @@ impl ParticleWorld {
         self.instances.is_empty()
     }
 
+    /// Limits live particle count (`None` = unlimited, used for High effects mode).
+    pub fn set_max_particles(&mut self, max: Option<usize>) {
+        self.max_particles = max;
+        if let Some(cap) = max {
+            self.trim_to_budget(cap);
+        }
+    }
+
+    fn trim_to_budget(&mut self, cap: usize) {
+        let mut total = self.len();
+        while total > cap {
+            let Some(idx) = self
+                .instances
+                .iter()
+                .position(|i| i.key.is_none() && !i.place.behind && i.place.fixed.is_none())
+            else {
+                break;
+            };
+            let removed: usize = self.instances[idx]
+                .emitters
+                .iter()
+                .map(|e| e.particles.len())
+                .sum();
+            self.instances.remove(idx);
+            total = total.saturating_sub(removed);
+        }
+    }
+
     /// Starts `system` at `place`; `key` names a persistent instance (holds, key beams) for
     /// [`ParticleWorld::place`] / [`ParticleWorld::stop`].
     pub fn spawn(&mut self, system: &Arc<ParticleSystem>, place: Placement, key: Option<u64>) {
+        if let Some(cap) = self.max_particles
+            && key.is_none()
+            && !place.behind
+            && place.fixed.is_none()
+        {
+            // Keep transient hit bursts bounded under intense streams on iGPUs.
+            self.trim_to_budget(cap.saturating_sub(16));
+        }
         let emitters = system
             .emitters
             .iter()
@@ -778,7 +819,8 @@ impl ParticleWorld {
         self.build_layer(lib, out, runs, false);
     }
 
-    /// [`ParticleWorld::build`] of the instances with `place.behind == behind` only.
+    /// [`ParticleWorld::build`] of the instances with `place.behind == behind` only, batched by
+    /// blend mode (`Masked`, `Translucent`, then `Additive`) so bursts stay in at most 3 draw calls.
     pub fn build_layer(
         &self,
         lib: &EffectLibrary,
@@ -786,7 +828,37 @@ impl ParticleWorld {
         runs: &mut Vec<(FxBlend, u32, u32)>,
         behind: bool,
     ) {
-        self.build_runs(lib, out, runs, |i| i.place.behind == behind, |_, m| m.blend);
+        for blend in [FxBlend::Masked, FxBlend::Translucent, FxBlend::Additive] {
+            let start = out.len() as u32;
+            for inst in self.instances.iter().filter(|i| i.place.behind == behind) {
+                let frame = inst.place.frame();
+                for (def, st) in inst.system.emitters.iter().zip(&inst.emitters) {
+                    if st.particles.is_empty() {
+                        continue;
+                    }
+                    let Some((material, m)) = lib.material(&def.material) else {
+                        continue;
+                    };
+                    if m.blend != blend {
+                        continue;
+                    }
+                    let pivot = pivot(def);
+                    for p in &st.particles {
+                        match def.mesh.as_ref().and_then(|n| lib.meshes.get(n)) {
+                            Some(mesh) => push_mesh_particle(out, &frame, p, mesh, material),
+                            None if def.mesh.is_none() => {
+                                push_sprite(out, &frame, def, p, pivot, material);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            let end = out.len() as u32;
+            if end > start {
+                runs.push((blend, start, end));
+            }
+        }
     }
 
     /// [`ParticleWorld::build`] with runs of equal material (`(material index, first vertex,
@@ -1594,5 +1666,62 @@ mod tests {
         assert!(near(f.dir([1.0, 0.0, 0.0]), [0.525, 0.0, -1.617]));
         assert!(near(f.dir([0.0, 0.0, 1.0]), [1.617, 0.0, 0.525]));
         assert!(near(f.origin, [-158.709, 0.0, -60.922]));
+    }
+
+    #[test]
+    fn build_layer_batches_interleaved_blends_and_caps_particles() {
+        let sys_trans = Arc::new(ParticleSystem {
+            name: "mix".into(),
+            warmup: 0.0,
+            emitters: vec![
+                emitter(
+                    "M_Add",
+                    vec![Module::Lifetime(Distribution::constant(&[1.0]))],
+                ),
+                emitter(
+                    "M_Trans",
+                    vec![Module::Lifetime(Distribution::constant(&[1.0]))],
+                ),
+            ],
+        });
+        let m_add = MaterialParams {
+            name: "M_Add".into(),
+            blend: Some("BLEND_Additive".into()),
+            ..MaterialParams::default()
+        };
+        let m_trans = MaterialParams {
+            name: "M_Trans".into(),
+            blend: Some("BLEND_Translucent".into()),
+            ..MaterialParams::default()
+        };
+        let lib = EffectLibrary::new(
+            TouchEffect::default(),
+            vec![],
+            vec![
+                (m_add, "vM_1_Base_004".into()),
+                (m_trans, "vM_1_Base_004".into()),
+            ],
+            vec![],
+            &HashMap::new(),
+        );
+        let mut w = ParticleWorld::default();
+        for lane in 0..5 {
+            w.spawn(&sys_trans, Placement::hit(lane as f32), None);
+        }
+        w.update(0.0);
+        let (mut out, mut runs) = (Vec::new(), Vec::new());
+        w.build_layer(&lib, &mut out, &mut runs, false);
+        // 5 interleaved instances collapse to just 2 batched draw runs (Translucent then Additive).
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].0, FxBlend::Translucent);
+        assert_eq!(runs[1].0, FxBlend::Additive);
+        assert_eq!(out.len(), 5 * 2 * 6);
+
+        // Capping transient particles keeps live count under the cap while retaining keyed instances.
+        w.spawn(&sys_trans, Placement::hit(0.0), Some(42));
+        w.update(0.0);
+        w.set_max_particles(Some(4));
+        assert!(w.has(42));
+        assert!(w.len() <= 4);
     }
 }

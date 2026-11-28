@@ -11,7 +11,7 @@ pub mod usm;
 use std::path::PathBuf;
 
 pub use ffmpeg::{find_ffmpeg, find_ffmpeg_from_env};
-pub use player::{Frame, VideoPlayer, yuv420_len};
+pub use player::{Frame, MAX_DECODE_SIZE, VideoPlayer, yuv420_len};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
