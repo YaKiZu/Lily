@@ -1,6 +1,6 @@
-# Lily (v0.3.0 Fork)
+# Lily (Fork)
 
-> **Windows x64 Release (v0.3.0):** This release targets **Windows 10/11 (64-bit) only** for now. Android APK support is planned to be tested and added in a later update.
+> **Windows x64 Releases:** Prebuilt releases currently target **Windows 10/11 (64-bit) only**. Android APK support will enter a dedicated debugging phase once the main Windows goals are complete. See the **[GitHub Releases](../../releases)** page for the detailed changelog of each version.
 >
 > **Acknowledgements & Transparency:** Huge thanks to **Dennis Yang ([Decycle](https://github.com/Decycle))** for creating the original **[Lily](https://github.com/Decycle/Lily)** project ([MIT License](LICENSE)). This fork was **vibecoded with AI (Google Antigravity & Gemini)** on top of Decycle's work.
 
@@ -32,14 +32,14 @@ real game, driven by injected touch input and recorded ([doc 07](docs/research/0
 Anything inferred rather than measured is marked `UNVERIFIED` in the code and docs. Open items are in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
-## What's New in v0.3.0
+## What This Fork Adds
 
-- **WACCA Reverse UI/UX fidelity:** pulsing animated halo around the active Genre & Song Select frames with corrected card Z-order, arc-hugging song title/artist plaque, harmonized rim button halos (`GO`/`BACK`/`DIFFICULTY` pink-magenta, light-blue `OPTIONS` with compact icon-above-label layout, purple `EXIT`), uniform rim arrows, and an animated eye-blinking **Lily (`chara001`)** navigator on the Options screen.
-- **Synced BGA monitor & background brightness:** circular-clipped background movie / 3D scene preview inside the Options monitor frame, synced with preview audio, plus seamless video handoff into gameplay and `BG BRIGHT` (`0%–100%`) adjustment.
-- **Community custom charts (`CustomCharts/`):** dedicated **`CUSTOM`** category with strict per-difficulty chart counts (`NORMAL` / `HARD` / `EXPERT` / `INFERNO`), `.mer` chart loading, `.ogg`/`.wav`/`.mp3` audio decoding, `desc.txt`/`meta.toml` metadata, and custom jackets while keeping all custom songs browsable in Song Select.
-- **First-launch player name & Display Options:** dedicated **`ENTER PLAYER NAME`** prompt on first run plus Title-screen **`DISPLAY OPTIONS`** (borderless / fullscreen / windowed mode, resolution selector, VSync toggle, and editable player name).
-- **Windows desktop polish:** **`PERF INFO` defaults to `OFF`** at every launch (still toggleable via Options or `F3`), no background Windows CMD console window (`windows_subsystem = "windows"` and hidden subprocess consoles for `ffmpeg` / `7z`), and a transparent circular **Lily app icon** embedded in `lily.exe` and the window/taskbar.
-- **Platform note:** v0.3.0 is released **for Windows only**; Android builds will be tested and published in a future update.
+- **1:1 SongSelect & WACCA Reverse UI fidelity:** aligned side song cards with full 9-slice grey frames, crenellated top/bottom mini-jacket strip, curved purple arches, dual-color category tabs, centered counter capsule, **GENRE JUMP** rim buttons, harmonized thin border halos with continuous pulse + press-flash animations, ported **`ActiveGlow`** shader around the center frame, mini **Clear** and **Rank** badges on played side cards, and an animated eye-blinking **Lily (`chara001`)** navigator on the Options screen.
+- **Gameplay HUD & Result screen polish:** radially centered curved HUD text on the pink ring, 1-click/tap Result animation skip, **GO** and **RETRY** aligned along the circle rim, and lateral anti-aliasing on oblique connecting lines and angled Result panels.
+- **Display Options, iGPU performance & Intel DX12 fix:** **`RENDER SCALE`** (`50%`–`100%` in `5%` steps), **`MSAA`** (`OFF` / `2X` / `4X`), borderless/fullscreen/windowed mode, resolution selector, VSync toggle, strict disc scissor-rect + draw batching for dense charts, and 8-px aligned offscreen render targets to prevent Intel DX12 flickering/clipping. Tested and working on **Microsoft Surface Pro 7** (touchscreen + Intel Iris Plus).
+- **Synced BGA monitor & background brightness:** circular-clipped background movie / 3D scene preview inside the Options monitor frame, synced with preview audio with strict loop resynchronization, seamless handoff into gameplay, and `BG BRIGHT` (`0%–100%`).
+- **Community custom charts (`CustomCharts/`):** dedicated **`CUSTOM`** category with per-difficulty chart counts (`NORMAL` / `HARD` / `EXPERT` / `INFERNO`), `.mer` chart loading, `.ogg`/`.wav`/`.mp3` audio decoding, `desc.txt`/`meta.toml` metadata, and custom jackets.
+- **First-launch setup & Windows desktop polish:** **`ENTER PLAYER NAME`** prompt on first run, **`PERF INFO` defaulting to `OFF`** at launch (`F3`), no background Windows CMD console window (`windows_subsystem = "windows"` and hidden subprocess consoles for `ffmpeg` / `7z`), and an embedded transparent circular **Lily app icon**.
 
 ## Screenshots
 
@@ -52,8 +52,8 @@ No game images are committed to this repository. To see Lily, run it with your o
 - Real note meshes, shaders, hit effects, circular-clipped BGA monitor previews, synced background movies (optional) and the no-movie background scene.
 - Touch input on a virtual 60 × 4 sensor ring, like the cabinet, with an optional on-screen touch guide. The mouse works as a single finger.
 - Menu music and menu sounds from the game's own sound banks, and a pause menu (resume, retry, quit) during play.
-- First-launch player name entry and **Display Options** (borderless/fullscreen/windowed, resolution, VSync).
-- Multi-platform codebase including iPad and Android targets ([ios/README.md](ios/README.md), [android/README.md](android/README.md)) — *v0.3.0 prebuilt release is Windows x64 only; Android builds will follow after testing*.
+- First-launch player name entry and **Display Options** (borderless/fullscreen/windowed, resolution, VSync, `RENDER SCALE`, `MSAA`).
+- Multi-platform codebase including iPad and Android targets ([ios/README.md](ios/README.md), [android/README.md](android/README.md)) — *prebuilt releases are Windows x64 only; Android builds will follow after dedicated debugging*.
 - Options: note speed, timing offset with a tap-along TIMING CHECK, mirror, autoplay, practice speed, background brightness, and more.
 - Results with grade, lamp, judgement counts and fast/late, saved personal bests, rating and Reverse Points.
 
